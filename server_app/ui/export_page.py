@@ -310,6 +310,7 @@ class ExportPage(QWidget):
             "todo_dir": self.config.todo_dir,
             "files_dir": self.config.files_dir,
             "c2c_dir": self.config.c2c_dir,
+            "server_root": self.config.server_root,
         }
         content = build_profile_content(name, server_id, info, client_id=client_id)
         with open(output_path, "w", encoding="utf-8") as f:

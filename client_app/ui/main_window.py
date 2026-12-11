@@ -668,6 +668,10 @@ class ClientMainWindow(QWidget):
                         CHANGE_MOD: "服务器内容有更新，将替换本地文件",
                         CHANGE_DEL: "服务器要求删除本地这个文件",
                     }.get(kind, desc)
+            if task.action == "install" and getattr(task, "source_abs", ""):
+                # 只存服务端一份的文件（双端模组等）：说明来源，下载地址由服务器指定
+                desc = (desc + "（从服务端运行目录下载，服务器只存一份）"
+                        if desc else "从服务端运行目录下载，服务器只存一份")
             tags = task.tags
             if tags:
                 desc = f"{desc}  [{'、'.join(tags)}]" if desc else f"[{'、'.join(tags)}]"

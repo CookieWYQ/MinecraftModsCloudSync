@@ -53,6 +53,8 @@ from PySide6.QtWidgets import (
 )
 
 from app_common import auto_sync, winutil
+from app_common.client_sources import rename as rename_client_sources
+from app_common.client_sources import update as update_client_sources
 from app_common.mod_links import add_mod_web_menu
 from app_common.file_manager import (
     CATEGORY_LABELS,
@@ -70,6 +72,7 @@ from app_common.file_manager import (
     rename_remote,
     scan_overview,
     target_rels,
+    toggle_name,
     toggle_remote,
     upload_items,
 )
@@ -731,6 +734,21 @@ class FileManagerPage(QWidget):
         with SFTPManager(info["host"], info["port"],
                          info["username"], info["password"]) as sftp:
             summary = toggle_remote(sftp, info["root"], rels, enable)
+            if info.get("kind") == "server" and summary.get("ok"):
+                # 双端文件（只存服务端一份）启用/禁用后文件名变了：同步更新
+                # 「服务端直接下发」清单，否则发布待办会把它当成被删除。
+                mapping = {}
+                for new_rel in summary["ok"]:
+                    parent, name = posixpath.dirname(new_rel), posixpath.basename(new_rel)
+                    old_name = toggle_name(name)  # 再翻转一次 = 原文件名
+                    old_rel = f"{parent}/{old_name}".strip("/") if parent else old_name
+                    if old_rel != new_rel:
+                        mapping[old_rel] = new_rel
+                if mapping:
+                    try:
+                        rename_client_sources(sftp, info["todo_dir"], mapping)
+                    except Exception as exc:
+                        log.warning("更新客户端分发清单失败（启用/禁用后）: %s", exc)
         summary["root"] = info["root"]
         return json.dumps(summary, ensure_ascii=False)
 
@@ -779,6 +797,12 @@ class FileManagerPage(QWidget):
         with SFTPManager(info["host"], info["port"],
                          info["username"], info["password"]) as sftp:
             new_rel = rename_remote(sftp, info["root"], rel, new_name)
+            if info.get("kind") == "server":
+                # 只存服务端一份的文件改名的，同步更新「服务端直接下发」清单
+                try:
+                    rename_client_sources(sftp, info["todo_dir"], {rel: new_rel})
+                except Exception as exc:
+                    log.warning("更新客户端分发清单失败（重命名后）: %s", exc)
         return json.dumps({"new_rel": new_rel}, ensure_ascii=False)
 
     def _on_rename_done(self, ok: bool, msg: str):
@@ -876,6 +900,13 @@ class FileManagerPage(QWidget):
             summary = delete_remote(
                 sftp, info["root"], rels, store,
                 "server" if info["kind"] == "server" else "client")
+            if info.get("kind") == "server" and summary.get("ok"):
+                # 删掉的若是「只存服务端一份」的文件，从分发清单移除
+                try:
+                    update_client_sources(sftp, info["todo_dir"],
+                                          remove=summary["ok"])
+                except Exception as exc:
+                    log.warning("更新客户端分发清单失败（删除后）: %s", exc)
             if store is not None:
                 summary["pruned"] = len(store.prune(
                     info["history_keep"], info["history_max_mb"]))

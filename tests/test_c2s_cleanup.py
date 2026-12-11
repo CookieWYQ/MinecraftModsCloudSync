@@ -279,7 +279,9 @@ def main():
         for rel in expected_obsolete | expected_junk:
             assert not remote_exists(rel), f"发送后仍残留: {rel}"
         assert remote_exists("mods/keepmod-1.0.jar"), "服务端独有文件不应被删除"
-        assert remote_exists("client_files/mods/smoothmovement-1.21.1-3.3.jar")
+        # 新版 smoothmovement 是双端文件：只存服务端一份，不再复制到客户端仓库
+        assert remote_exists("mods/smoothmovement-1.21.1-3.3.jar")
+        assert not remote_exists("client_files/mods/smoothmovement-1.21.1-3.3.jar")
         assert not remote_exists("client_files/mods/smoothmovement-1.21.1-2.8.jar")
         print("发送清理 OK（旧版 / 临时文件已从两个仓库移除；服务端独有保留）")
 

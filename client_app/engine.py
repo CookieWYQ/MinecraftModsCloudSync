@@ -47,6 +47,10 @@ def profile_sftp_info(profile: dict) -> dict:
         "todo_dir": _abs_remote(sftp.get("todo_dir"), DEFAULT_REMOTE_TODO_DIR),
         "files_dir": _abs_remote(sftp.get("files_dir"), DEFAULT_REMOTE_FILES_DIR),
         "c2c_dir": _abs_remote(sftp.get("c2c_dir"), DEFAULT_REMOTE_C2C_DIR),
+        # 服务端运行目录：部分文件（双端模组等）只存服务端一份，待办里用绝对路径
+        # （TaskItem.source_abs）下发，客户端直接从服务端目录下载。旧配置没有该字段，
+        # 默认按服务器根目录处理（多数服务器 server_root 就是 /）。
+        "server_root": _abs_remote(sftp.get("server_root"), "/"),
     }
 
 
@@ -64,6 +68,31 @@ def _connect(info: dict) -> SFTPManager:
     """客户端统一以脱敏模式建立连接（日志/异常不出现地址与凭据）。"""
     return SFTPManager(info["host"], info["port"], info["username"],
                        info["password"], sanitize_log=True)
+
+
+def _fallback_source(sftp: SFTPManager, task, files_dir: str,
+                     server_root: str) -> str:
+    """install 任务在客户端文件仓库里找不到源文件时，回退到服务端运行目录。
+
+    用于兼容「旧版待办清单」：清单里只有相对路径（按 files_dir 解析），但文件已经
+    改为只存服务端一份（server_root 下同路径）。返回可下载的绝对路径，找不到返回空串。
+    """
+    rel = (task.source or task.target or "").replace("\\", "/").strip("/")
+    if not rel or not server_root:
+        return ""
+    try:
+        alt = SFTPManager.join(server_root, safe_target(rel))
+    except ValueError:
+        return ""
+    if alt != SFTPManager.join(files_dir, rel) and sftp.exists(alt):
+        log.info("待办源文件不在客户端文件仓库，改用服务端运行目录：%s", rel)
+        return alt
+    return ""
+
+
+def _source_label(task) -> str:
+    """日志用：install 任务的源位置说明（不输出路径，避免泄露服务器目录）。"""
+    return "服务端目录" if getattr(task, "source_abs", "") else "客户端文件仓库"
 
 
 # ---------------- 更新检查 ----------------
@@ -230,8 +259,14 @@ def apply_update(config: ClientConfig, profile: dict, manifest: TodoManifest,
         with tempfile.TemporaryDirectory(prefix="mc_sync_") as tmp:
             count = [0]
 
-            def apply_tasks(tasks, source_root):
-                """按任务应用：install 从 source_root 下载，download 从共享区下载，delete 删除。"""
+            def apply_tasks(tasks, source_root, fallback_root=""):
+                """按任务应用：install 从 source_root 下载，download 从共享区下载，delete 删除。
+
+                install 的源路径优先用任务里的绝对路径（``source_abs``，文件只存服务端
+                一份时由服务端写入）；老清单只有相对路径，就在客户端仓库里找，
+                找不到时再到服务端运行目录（``fallback_root``）找同路径文件——
+                这样「双端文件改为只存服务端一份」后，旧清单也能正常应用。
+                """
                 for task in tasks:
                     try:
                         if task.optional and task.id in skip_ids:
@@ -251,9 +286,12 @@ def apply_update(config: ClientConfig, profile: dict, manifest: TodoManifest,
                             else:
                                 summary["skipped"].append(f"{target}（不存在）")
                         elif task.action == "install":
-                            remote = TodoManifest.remote_source_path(
-                                sftp, source_root, task.source or target)
+                            remote = TodoManifest.task_source_remote(
+                                task, source_root)
                             if not sftp.exists(remote):
+                                remote = _fallback_source(
+                                    sftp, task, source_root, fallback_root)
+                            if not remote or not sftp.exists(remote):
                                 summary["errors"].append(
                                     f"{target}（服务器缺少源文件）")
                             else:
@@ -263,7 +301,8 @@ def apply_update(config: ClientConfig, profile: dict, manifest: TodoManifest,
                                             exist_ok=True)
                                 shutil.move(local_tmp, abs_target)
                                 summary["installed"].append(target)
-                                log.info("已安装: %s", target)
+                                log.info("已安装: %s（源：%s）", target,
+                                         _source_label(task))
                         elif task.action == "download":
                             # 从 .upload_files 共享区下载到游戏目录（保留相对结构）
                             remote = SFTPManager.join(shared_root,
@@ -289,7 +328,8 @@ def apply_update(config: ClientConfig, profile: dict, manifest: TodoManifest,
                     if progress_cb:
                         progress_cb(count[0], total, task.summary())
 
-            apply_tasks(s2c_tasks, info["files_dir"])
+            apply_tasks(s2c_tasks, info["files_dir"],
+                        fallback_root=info.get("server_root") or "")
             if c2c_tasks:
                 apply_tasks(c2c_tasks, c2c_files_root(info["c2c_dir"], ident))
 
@@ -396,13 +436,15 @@ def auto_sync_run(config: ClientConfig, profile: dict, apply: bool = True,
             return result
         plan = plan_sync(sftp, info["files_dir"], game_dir, policy,
                          progress_cb,
-                         workers=getattr(config, "scan_conns", 4))
+                         workers=getattr(config, "scan_conns", 4),
+                         server_root=info.get("server_root") or "")
         for key in ("remote_files", "local_files", "downloads", "extras",
                     "total_bytes", "warnings", "scanned_at"):
             result[key] = plan.get(key, result.get(key))
         if apply and plan["downloads"]:
             summary = apply_sync(sftp, info["files_dir"], game_dir,
-                                 plan["downloads"], progress_cb)
+                                 plan["downloads"], progress_cb,
+                                 server_root=info.get("server_root") or "")
             result["installed"] = summary["installed"]
             result["errors"] = summary["errors"]
             result["bytes"] = summary["bytes"]

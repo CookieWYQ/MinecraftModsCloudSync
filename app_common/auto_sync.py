@@ -8,6 +8,11 @@
 
 适合「服务器上的文件就是最新版，玩家不必等服主发布待办」的场景。两条链路互不影响。
 
+单份存储：双端文件只存服务端一份（服务端运行目录），不复制到客户端仓库。
+这类文件由服务端在保存策略时自动写入 ``server_files``（相对路径清单，来自待办目录的
+``client_sources.json``）；客户端按同一份清单从服务端运行目录扫描/下载，其余文件仍从
+``files_dir`` 读取。
+
 职责划分：
 - 服务端：编辑并下发策略文件 ``{todo_dir}/auto_sync.json``（总开关 + 白名单 + 黑名单）；
 - 客户端：读取策略，只比较/下载策略允许的路径；**绝不删除本地文件**（本地多余文件只报告）。
@@ -54,13 +59,14 @@ def policy_path(todo_dir: str) -> str:
 
 
 def new_policy(enabled: bool = False, include=None, exclude=None,
-               note: str = "") -> dict:
+               note: str = "", server_files=None) -> dict:
     """构造一份规范化的策略。include 为空表示不同步任何文件。"""
     return normalize_policy({
         "enabled": bool(enabled),
         "include": list(include or []),
         "exclude": list(exclude if exclude is not None
                          else DEFAULT_SYNC_EXCLUDE_PATTERNS),
+        "server_files": list(server_files or []),
         "note": note,
         "updated_at": _now_iso(),
     })
@@ -77,7 +83,9 @@ def normalize_policy(raw) -> dict:
 
     - 未知字段忽略；缺失字段取安全默认值（关闭、空白名单）；
     - 白名单/黑名单条目统一为 POSIX 相对路径；拒绝 ``..`` / 绝对路径；
-    - 条目去重（忽略大小写），保留填写顺序。
+    - 条目去重（忽略大小写），保留填写顺序；
+    - ``server_files``：由服务端自动带入的「只存服务端一份、直接下发」文件清单
+      （来自待办目录的 client_sources.json），客户端按清单从服务端运行目录读取。
     """
     raw = raw if isinstance(raw, dict) else {}
     return {
@@ -85,18 +93,20 @@ def normalize_policy(raw) -> dict:
         "enabled": bool(raw.get("enabled", False)),
         "include": _clean_entries(raw.get("include")),
         "exclude": _clean_entries(raw.get("exclude")),
+        "server_files": _clean_entries(raw.get("server_files")),
         "note": str(raw.get("note") or ""),
         "updated_at": str(raw.get("updated_at") or ""),
     }
 
 
 def policy_signature(policy) -> str:
-    """策略内容指纹（开关 + 白名单 + 黑名单）；只用于界面提示，不参与安全判断。"""
+    """策略内容指纹（开关 + 白名单 + 黑名单 + 服务端直发清单）；只用于界面提示。"""
     policy = normalize_policy(policy)
     payload = {
         "enabled": policy["enabled"],
         "include": policy["include"],
         "exclude": policy["exclude"],
+        "server_files": policy["server_files"],
     }
     blob = json.dumps(payload, ensure_ascii=False, sort_keys=True,
                       separators=(",", ":"))
@@ -325,9 +335,74 @@ def dir_allowed(policy: dict, rel: str) -> bool:
 
 
 # ---------------- 扫描 ----------------
+def _scan_server_files(sftp: SFTPManager, server_root: str, wanted: list[str],
+                       progress_cb=None,
+                       workers: int = DEFAULT_SCAN_WORKERS) -> dict[str, dict]:
+    """按策略的 ``server_files`` 清单读取服务端运行目录里文件的大小/修改时间。
+
+    这些文件只存服务端一份（双端模组等），不在 files_dir 里。按顶层目录一次性递归
+    列目录（而不是逐个 stat 往返），只保留清单内的路径。返回 ``{rel: {size, mtime, root}}``。
+    """
+    wanted_set = {str(rel) for rel in wanted or () if str(rel).strip()}
+    by_top: dict[str, set[str]] = {}
+    for rel in wanted_set:
+        top = rel.split("/", 1)[0]
+        if top and "/" in rel:
+            by_top.setdefault(top, set()).add(rel)
+    out: dict[str, dict] = {}
+    root = str(server_root or "/")
+    for top in sorted(by_top):
+        base = SFTPManager.join(root, top)
+        if not sftp.exists(base):
+            log.warning("自动同步：服务端直接下发目录不存在 %s", base)
+            continue
+        try:
+            rows = sftp.list_files_recursive_with_meta(
+                base, max_workers=workers, use_cache=False)
+        except Exception as exc:
+            log.warning("自动同步：读取服务端直接下发目录失败 %s: %s", base, exc)
+            continue
+        for rel, size, mtime in rows:
+            full = f"{top}/{rel}".strip("/")
+            if full in by_top[top]:
+                out[full] = {"size": int(size or 0),
+                             "mtime": int(mtime or 0), "root": "server"}
+        if progress_cb:
+            progress_cb(0, 0,
+                        f"已读取服务端直接下发目录 {top}/（{len(rows)} 个文件）")
+    return out
+
+
+def sync_policy_server_files(sftp: SFTPManager, todo_dir: str, rels) -> bool:
+    """把「服务端直接下发」的文件清单并入已下发的自动同步策略（server_files）。
+
+    服务端在 C2S 发送 / 清理重复副本后调用：文件改为只存服务端一份时，自动同步也要
+    从服务端运行目录读取它们。策略不存在（服主没启用自动同步）时什么都不做。
+    返回是否实际修改了策略。
+    """
+    policy = load_policy(sftp, todo_dir)
+    if policy is None:
+        return False
+    policy = normalize_policy(policy)
+    files = sorted({str(rel).strip("/") for rel in rels or () if str(rel).strip()},
+                   key=str.lower)
+    if policy.get("server_files") == files:
+        return False
+    policy["server_files"] = files
+    policy["updated_at"] = _now_iso()
+    save_policy(sftp, todo_dir, policy)
+    log.info("自动同步策略已同步服务端直发清单：%d 个文件", len(files))
+    return True
+
+
 def scan_remote(sftp: SFTPManager, files_dir: str, policy: dict,
-                progress_cb=None, workers: int = DEFAULT_SCAN_WORKERS) -> dict[str, dict]:
-    """按策略扫描服务器 ``files_dir``，返回 ``{相对路径: {size, mtime}}``。
+                progress_cb=None, workers: int = DEFAULT_SCAN_WORKERS,
+                server_root: str = "") -> dict[str, dict]:
+    """按策略扫描服务器，返回 ``{相对路径: {size, mtime, root}}``。
+
+    - 主来源 ``files_dir``（客户端文件仓库）；
+    - 策略 ``server_files`` 里列出的文件从 ``server_root``（服务端运行目录）读取
+      （``root="server"``），用于「双端文件只存服务端一份」的单份存储方案。
 
     使用多条 SFTP 连接并行列目录（workers 条，受全局并发名额限制）：单个会话
     逐目录往返在文件多时很慢，并行后扫描时间通常能降到原来的 1/3 ~ 1/5。
@@ -351,8 +426,21 @@ def scan_remote(sftp: SFTPManager, files_dir: str, policy: dict,
         dir_filter=lambda rel: dir_allowed(policy, rel),
         file_filter=lambda rel: path_allowed(policy, rel),
         use_cache=False)
-    result = {rel: {"size": int(size or 0), "mtime": int(mtime or 0)}
+    result = {rel: {"size": int(size or 0), "mtime": int(mtime or 0),
+                    "root": "client"}
               for rel, size, mtime in rows}
+
+    # 服务端运行目录里「只存一份、直接下发」的文件
+    server_files = policy.get("server_files") or []
+    if server_files:
+        if progress_cb:
+            progress_cb(0, 0, f"正在读取服务端直接下发的文件…（{len(server_files)} 个）")
+        extra = _scan_server_files(sftp, server_root, server_files,
+                                   progress_cb, workers)
+        for rel, meta in extra.items():
+            if not path_allowed(policy, rel):
+                continue  # 与主来源一致：黑名单优先，被排除的文件不参与自动同步
+            result[rel] = meta
     if progress_cb:
         progress_cb(0, 0, f"服务器范围内共 {len(result)} 个文件")
     return result
@@ -394,7 +482,8 @@ def scan_local(local_dir: str, policy: dict, progress_cb=None) -> dict[str, dict
 
 # ---------------- 对比计划 ----------------
 def plan_sync(sftp: SFTPManager, files_dir: str, local_dir: str, policy: dict,
-              progress_cb=None, workers: int = 4) -> dict:
+              progress_cb=None, workers: int = 4,
+              server_root: str = "") -> dict:
     """对比服务器与本地，生成「需要下载」的计划（不修改任何文件）。
 
     判定顺序：
@@ -417,7 +506,8 @@ def plan_sync(sftp: SFTPManager, files_dir: str, local_dir: str, policy: dict,
 
     if progress_cb:
         progress_cb(0, 0, "正在扫描服务器文件…")
-    remote = scan_remote(sftp, files_dir, policy, progress_cb, workers=workers)
+    remote = scan_remote(sftp, files_dir, policy, progress_cb, workers=workers,
+                         server_root=server_root)
     if progress_cb:
         progress_cb(0, 0, f"正在扫描本地文件（服务器范围内 {len(remote)} 个）…")
     local = scan_local(local_dir, policy, progress_cb)
@@ -433,11 +523,13 @@ def plan_sync(sftp: SFTPManager, files_dir: str, local_dir: str, policy: dict,
         if local_hit is None:
             downloads.append({"rel": rel, "action": "new",
                               "size": meta["size"],
-                              "mtime": meta["mtime"]})
+                              "mtime": meta["mtime"],
+                              "root": meta.get("root", "client")})
         elif local_hit[1]["size"] != meta["size"]:
             downloads.append({"rel": rel, "action": "update",
                               "size": meta["size"],
-                              "mtime": meta["mtime"]})
+                              "mtime": meta["mtime"],
+                              "root": meta.get("root", "client")})
         else:
             same_keys.append((rel, meta, local_hit[0], local_hit[1]))
 
@@ -454,8 +546,10 @@ def plan_sync(sftp: SFTPManager, files_dir: str, local_dir: str, policy: dict,
     if same_keys:
         if progress_cb:
             progress_cb(0, len(same_keys), "对比大小相同的文件内容…")
-        remote_paths = {rel: SFTPManager.join(files_dir, rel)
-                        for rel, _meta, _lrel, _lmeta in same_keys}
+        remote_paths = {
+            rel: SFTPManager.join(
+                server_root if meta.get("root") == "server" else files_dir, rel)
+            for rel, meta, _lrel, _lmeta in same_keys}
 
         def hash_progress(done: int, total: int, rel: str):
             if progress_cb:
@@ -485,7 +579,8 @@ def plan_sync(sftp: SFTPManager, files_dir: str, local_dir: str, policy: dict,
             if changed:
                 downloads.append({"rel": rel, "action": "update",
                                   "size": meta["size"],
-                                  "mtime": meta["mtime"]})
+                                  "mtime": meta["mtime"],
+                                  "root": meta.get("root", "client")})
             if progress_cb and idx % 20 == 0:
                 progress_cb(idx, len(same_keys), f"对比 {rel}…")
 
@@ -530,8 +625,12 @@ def _local_target(game_dir: str, rel: str) -> str:
 
 
 def apply_sync(sftp: SFTPManager, files_dir: str, local_dir: str,
-               downloads: list[dict], progress_cb=None) -> dict:
+               downloads: list[dict], progress_cb=None,
+               server_root: str = "") -> dict:
     """把计划中的文件逐个下载到本地游戏目录（先下到临时文件再原子替换）。
+
+    源位置跟随计划里的 ``root``：``server`` 表示只存服务端一份的文件，从服务端运行
+    目录（server_root）下载；其余从客户端文件仓库（files_dir）下载。
 
     单个文件失败只记入 ``errors``，不中断其余文件；本地已有文件在下载成功前
     不会被覆盖，因此网络中断不会留下半个文件。
@@ -545,7 +644,9 @@ def apply_sync(sftp: SFTPManager, files_dir: str, local_dir: str,
             rel = str(item.get("rel") or "")
             try:
                 target_rel = safe_target(rel)
-                remote = SFTPManager.join(files_dir, target_rel)
+                source_dir = (server_root if item.get("root") == "server"
+                              else files_dir)
+                remote = SFTPManager.join(source_dir, target_rel)
                 target = _local_target(local_dir, target_rel)
                 local_tmp = os.path.join(tmp, f"f{idx}")
                 sftp.download(remote, local_tmp)

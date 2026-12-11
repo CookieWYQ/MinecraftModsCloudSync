@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
-"""服务端 - 发布待办页：检测客户端文件目录（client_files）的改动，选择是否发布到客户端。
+"""服务端 - 发布待办页：检测要下发给客户端的文件改动，选择是否发布到客户端。
 
-**本页只管一件事：要发什么给客户端。** 来源只有 client_files ——
-它是「待下发给客户端的文件」的存放/下载区（服主新做的客户端模组、资源包、配置等
-不能塞进服务端 mods，否则服务端会加载到客户端模组而炸，所以放这儿让客户端来下）。
-服务端 mods 是服务端自己加载模组的目录，与「发不发客户端」无关，本页不读它。
+**本页只管一件事：要发什么给客户端。** 来源有两处：
 
-- 每次打开本页都**实时读取服务器上的 client_files**（服主可能绕过本工具直接往服务器
+- ``client_files``（客户端文件目录）：仅客户端模组、资源包、配置等「只给客户端」的文件；
+  服务端不加载它们，所以不能塞进服务端 mods。
+- 服务端运行目录（``server_root``，如 ``mods``）：**双端文件只存一份**在这里（服务端
+  必须加载）；待办清单里记录它的绝对路径，客户端直接从服务端目录下载，不再复制一份到
+  client_files（详见 ``app_common/client_sources.py``）。
+
+- 每次打开本页都**实时读取服务器上的上述两处目录**（服主可能绕过本工具直接往服务器
   加文件，只看本地快照会漏），再与「上次发布基线」对比，列出全部新增/替换/改名/删除。
 - 改动树即任务清单：全部默认启用（发布），右键可禁用（变灰）/重新启用/批注。
 - 发布时只把「启用」的改动写入清单；禁用项保持原基线，下次仍会检测出来。
@@ -44,6 +47,8 @@ from PySide6.QtWidgets import (
 
 from app_common import winutil
 from app_common.c2c import abs_c2c_dir
+from app_common.client_sources import load as load_client_sources
+from app_common.client_sources import update as update_client_sources
 from app_common.constants import config_dir
 from app_common.file_hash import hash_remote_parallel
 from app_common.logger import get_logger
@@ -89,6 +94,22 @@ def client_files_from_repo_snapshot(server_id: str) -> dict[str, dict]:
     for key, meta in snap_files.items():
         if key.startswith(prefix) and len(key) > len(prefix):
             out[key[len(prefix):]] = meta
+    return out
+
+
+def server_files_from_repo_snapshot(server_id: str) -> dict[str, dict]:
+    """从「服务端文件仓库」快照里取出**服务端运行目录**的条目 → {rel: {"size", "hash"}}。
+
+    与 ``client_files_from_repo_snapshot()`` 对称：用于「只存服务端一份、直接下发」
+    的文件，检测时当作「内容相同的提示」复用哈希（省一次远程哈希），
+    不作为文件是否存在的依据（以服务器实时目录为准）。
+    """
+    out: dict[str, dict] = {}
+    snap_files = normalize_files(load_snapshot(server_id, "repo").get("files", {}))
+    for key, meta in snap_files.items():
+        if key.startswith("client_files/") or "/" not in key:
+            continue
+        out[key] = meta
     return out
 
 
@@ -229,8 +250,9 @@ class TodoPage(QWidget):
 
         # 客户端分发检测：改动树即任务清单，全部默认发布，右键可禁用/批注
         detect_box = QGroupBox(
-            "发布给客户端的内容（来自客户端文件目录 client_files，与上次发布基线对比；"
-            "全部默认发布，右键可禁用 / 批注，Ctrl/Shift 多选、Ctrl+Shift+A 反选）")
+            "发布给客户端的内容（客户端仓库 client_files + 服务端运行目录里只存一份的"
+            "双端文件，与上次发布基线对比；全部默认发布，右键可禁用 / 批注，"
+            "Ctrl/Shift 多选、Ctrl+Shift+A 反选）")
         dv = QVBoxLayout(detect_box)
         dv.setSpacing(6)
 
@@ -369,7 +391,8 @@ class TodoPage(QWidget):
         self._auto_mode = auto
         self._detecting = True
         self.btn_detect.setEnabled(False)
-        self.lbl_status.setText("正在读取服务器客户端文件目录，并与上次发布基线对比…")
+        self.lbl_status.setText(
+            "正在读取服务器客户端文件目录与服务端直接下发的文件，并与上次发布基线对比…")
         worker = Worker(self._detect_worker)
         worker.progress.connect(self._on_detect_progress)
         worker.done.connect(self._on_detect_done)
@@ -380,9 +403,18 @@ class TodoPage(QWidget):
         self.lbl_status.setText(fmt_progress(current, total, message, "检测客户端改动"))
 
     def _detect_worker(self, progress_cb=None) -> str:
-        """实时扫描服务器客户端文件目录（client_files） vs 上次发布基线，返回 JSON。
+        """实时扫描服务器客户端文件目录（client_files）与服务端直接下发的文件，
+        与上次发布基线对比，返回 JSON。
 
-        每行：{"rel", "status": new|update|rename|deleted|obsolete, "size", "old_rel"?}
+        两处来源：
+
+        - ``files_dir``（client_files）：客户端文件仓库，照常整目录扫描；
+        - 服务端运行目录（``server_root``）里「只存一份、直接下发」的文件：由待办
+          目录的 ``client_sources.json`` 指定（C2S 发送双端文件 / 清理重复副本时登记），
+          路径为 ``server_root/rel``，**不再复制到 client_files**。
+
+        每行：``{"rel", "status": new|update|rename|deleted|obsolete,
+        "root": "client"|"server", "size", "old_rel"?}``。
 
         判定条件组合（大小 + 哈希）：
         - 基线无 → 新增；
@@ -401,24 +433,67 @@ class TodoPage(QWidget):
         disabled = set(self._state.get("disabled") or ())
         pub = load_snapshot(server_id, "publish")
         base = normalize_files(pub.get("files", {}))
-        snap_files = client_files_from_repo_snapshot(server_id)  # 「更新服务端」扫描时算过的哈希
+        snap_client = client_files_from_repo_snapshot(server_id)
+        snap_server = server_files_from_repo_snapshot(server_id)
         cache = _load_hash_cache(server_id)
+
+        client_dir = self.config.files_dir
+        server_root = self.config.server_root
 
         with SFTPManager(self.config.host(), self.config.port(),
                          self.config.username(), self.config.password()) as sftp:
             # 1) 实时读取服务器上的 client_files（大小 + 修改时间）
-            if not sftp.exists(self.config.files_dir):
+            if not sftp.exists(client_dir):
                 if base:
                     # 目录突然不存在：若当成「空目录」会把已发布文件全判成删除，必须中止
                     raise RuntimeError(
-                        f"服务器客户端文件目录不存在：{self.config.files_dir}\n"
+                        f"服务器客户端文件目录不存在：{client_dir}\n"
                         "为避免误把已发布文件全部当成「删除」下发，已中止检测。\n"
                         "请检查「服务器设置」里的客户端文件目录是否填写正确。")
                 log.info("客户端文件目录尚不存在（首次发布前），按空目录处理: %s",
-                         self.config.files_dir)
+                         client_dir)
                 current: dict[str, dict] = {}
             else:
-                current = self._scan_client_files(sftp, progress_cb)
+                current = {rel: {**meta, "root": "client"}
+                           for rel, meta in self._scan_client_files(sftp, progress_cb).items()}
+
+            # 2) 服务端运行目录里「只存一份、直接下发」的文件（来源清单登记）
+            sources = load_client_sources(sftp, self.config.todo_dir)
+            needed = sorted(rel for rel in sources if rel not in current)
+            if needed:
+                if progress_cb:
+                    progress_cb(0, len(needed),
+                                f"正在读取服务端直接下发的文件…（{len(needed)} 个）")
+                server_meta = self._scan_server_sources(sftp, needed, progress_cb)
+                for rel, meta in server_meta.items():
+                    root = "server"
+                    current[rel] = {**meta, "root": root}
+                missing = [rel for rel in needed if rel not in server_meta]
+                if missing:
+                    log.warning(
+                        "客户端分发清单里 %d 个文件在服务端运行目录不存在（按删除处理）：%s",
+                        len(missing), "、".join(missing[:10]))
+                    # 自动修复清单：确认文件真的不在服务端、也不在客户端仓库里，
+                    # 且不在发布基线里（在基线的要按「删除」下发给客户端，暂时保留），
+                    # 才把条目从清单移除，避免清单越积越多无效项。
+                    stale = []
+                    for rel in missing:
+                        if rel in base or rel in current:
+                            continue
+                        if not sftp.exists(SFTPManager.join(server_root, rel)):
+                            stale.append(rel)
+                    if stale:
+                        try:
+                            update_client_sources(sftp, self.config.todo_dir,
+                                                  remove=stale)
+                            log.info("已清理 %d 个失效的客户端分发清单条目", len(stale))
+                        except Exception as exc:
+                            log.warning("清理失效的分发清单条目失败: %s", exc)
+            roots = {rel: meta.get("root", "client") for rel, meta in current.items()}
+
+            def source_path(rel: str) -> str:
+                base_dir = server_root if roots.get(rel) == "server" else client_dir
+                return TodoManifest.remote_source_path(sftp, base_dir, rel)
 
             # 「本次不发布」的路径彻底跳过：不比对、不算远程哈希，也不会被当成「已删除」。
             disabled_present = sorted(rel for rel in current if rel in disabled)
@@ -427,11 +502,13 @@ class TodoPage(QWidget):
                 current = {rel: meta for rel, meta in current.items()
                            if rel not in disabled}
 
+            server_n = sum(1 for rel in current if roots.get(rel) == "server")
             if progress_cb:
                 progress_cb(len(current), len(current),
-                            f"已读取服务器 {len(current)} 个客户端文件，正在确认内容…")
+                            f"已读取服务器 {len(current)} 个客户端文件"
+                            f"（其中 {server_n} 个由服务端目录直接下发），正在确认内容…")
 
-            # 2) 决定哪些文件需要重新计算哈希
+            # 3) 决定哪些文件需要重新计算哈希
             #    - 缓存里 (大小, 修改时间) 都对得上 → 内容没变，直接用缓存哈希；
             #    - 基线里同名同大小 → 必须重新确认（防止「大小不变、内容被替换」漏检）；
             #    - 基线里没有（新增）→ 只在可能配对成「改名」时才需要哈希。
@@ -450,9 +527,9 @@ class TodoPage(QWidget):
                     need_hash.append(rel)
                     continue
                 if bmeta is None:
-                    smeta = snap_files.get(rel)
-                    if smeta and smeta["size"] == size and smeta.get("hash"):
-                        cur_hash[rel] = smeta["hash"]
+                    hint = (snap_server if roots[rel] == "server" else snap_client).get(rel)
+                    if hint and hint["size"] == size and hint.get("hash"):
+                        cur_hash[rel] = hint["hash"]
             deleted_rels = [rel for rel in sorted(base)
                             if rel not in current and rel not in disabled]
             rename_sizes = {base[rel]["size"] for rel in deleted_rels
@@ -468,23 +545,24 @@ class TodoPage(QWidget):
                     if progress_cb:
                         progress_cb(done, count, f"计算哈希 {key}")
 
-                tasks = [(rel, TodoManifest.remote_source_path(
-                    sftp, self.config.files_dir, rel)) for rel in need_hash]
                 cur_hash.update(hash_remote_parallel(
                     sftp, self.config.host(), self.config.port(),
                     self.config.username(), self.config.password(),
-                    tasks, on_hash_progress,
+                    [(rel, source_path(rel)) for rel in need_hash],
+                    on_hash_progress,
                     workers=getattr(self.config, "scan_conns", 4)))
 
         rows = []
         for rel in sorted(current):
             rsize = current[rel]["size"]
+            root = roots[rel]
             bmeta = base.get(rel)
             if bmeta is None:
                 rows.append({"rel": rel, "status": "new", "size": rsize,
-                             "hash": cur_hash.get(rel)})
+                             "root": root, "hash": cur_hash.get(rel)})
             elif bmeta["size"] != rsize:
-                rows.append({"rel": rel, "status": "update", "size": rsize})
+                rows.append({"rel": rel, "status": "update", "size": rsize,
+                             "root": root})
             else:
                 # 大小相同：基线哈希优先；基线无哈希（旧数据）时用缓存中上次确认的哈希
                 bh = bmeta.get("hash")
@@ -495,13 +573,14 @@ class TodoPage(QWidget):
                 ch = cur_hash.get(rel)
                 if bh and ch and bh != ch:
                     # 大小相同但内容不同 → 替换
-                    rows.append({"rel": rel, "status": "update", "size": rsize})
+                    rows.append({"rel": rel, "status": "update", "size": rsize,
+                                 "root": root})
                 elif not ch:
                     # 哈希没算出来（网络/服务器限制）：保守按「内容未变」处理，不制造假更新
                     log.warning("发布待办检测：无法确认 %s 的内容哈希，按未变更处理", rel)
                 # 否则视为一致，不出行（当前哈希已写入缓存，下次可直接比对）
 
-        # 3) 更新哈希缓存：(rel → 大小/修改时间/哈希)，下次检测直接复用
+        # 4) 更新哈希缓存：(rel → 大小/修改时间/哈希)，下次检测直接复用
         new_cache: dict[str, dict] = {}
         for rel, meta in current.items():
             h = cur_hash.get(rel)
@@ -515,7 +594,7 @@ class TodoPage(QWidget):
                                   "mtime": meta["mtime"], "hash": h}
         _save_hash_cache(server_id, new_cache)
 
-        # 4) 改名配对：内容与「基线里已移除」的文件相同 → 判定为改名
+        # 5) 改名配对：内容与「基线里已移除」的文件相同 → 判定为改名
         matched = self._match_rename_pairs(rows, base, deleted_rels)
         final = []
         for r in rows:
@@ -528,10 +607,11 @@ class TodoPage(QWidget):
             if rel in matched.values():
                 continue  # 已作为改名的旧文件，不再单独删除
             final.append({"rel": rel, "status": "deleted",
-                          "size": base[rel]["size"]})
+                          "size": base[rel]["size"],
+                          "root": roots.get(rel, "client")})
         rows = final
 
-        # 旧版残留：client_files/mods 下同模组（去末尾版本段）存在多个版本时，
+        # 旧版残留：mods 下同模组（去末尾版本段）存在多个版本时，
         # 保留版本号最大的一个，其余标记为「旧版残留」（删除任务）。
         # 旧版残留优先于基线差异（即使同时是新增/更新，也视为待删除的旧版）。
         groups: dict[str, list[str]] = {}
@@ -548,15 +628,61 @@ class TodoPage(QWidget):
             obsolete_rels.update(rels[1:])
         rows = [r for r in rows if r["rel"] not in obsolete_rels]
         for rel in sorted(obsolete_rels):
-            rows.append({"rel": rel, "status": "obsolete", "size": current[rel]["size"]})
-        log.info("发布待办检测完成：服务器 client_files %d 个文件，基线 %d 个，改动 %d 项",
-                 len(current), len(base), len(rows))
+            rows.append({"rel": rel, "status": "obsolete",
+                         "size": current[rel]["size"],
+                         "root": roots.get(rel, "client")})
+        log.info("发布待办检测完成：服务器 client_files %d 个文件 + 直接下发 %d 个，"
+                 "基线 %d 个，改动 %d 项",
+                 len(current) - server_n, server_n, len(base), len(rows))
         return json.dumps(
             {"rows": rows, "current_count": len(current),
+             "server_source_count": server_n,
+             "source_list_count": len(sources),
              "baseline_saved_at": pub.get("saved_at", ""),
              "disabled_present": sorted(disabled_present),
-             "files_dir": self.config.files_dir, "server_root": self.config.server_root},
+             "files_dir": self.config.files_dir,
+             "server_root": self.config.server_root},
             ensure_ascii=False)
+
+    def _scan_server_sources(self, sftp, needed, progress_cb=None) -> dict[str, dict]:
+        """读取「服务端直接下发」文件的实际大小 / 修改时间。
+
+        ``needed`` 是相对路径集合（如 ``mods/foo.jar``）；按顶层目录一次性递归列目录，
+        避免逐个 stat 在文件多时来回往返。返回 ``{rel: {"size", "mtime"}}``。
+        读不到的目录记录告警并跳过（检测侧会把缺失文件按「已删除」处理，
+        由服主核对客户端分发清单是否过期）。
+        """
+        by_top: dict[str, set[str]] = {}
+        for rel in needed:
+            top = rel.split("/", 1)[0]
+            if not top:
+                continue
+            by_top.setdefault(top, set()).add(rel)
+        out: dict[str, dict] = {}
+        for top in sorted(by_top):
+            base = SFTPManager.join(self.config.server_root, top)
+            if not sftp.exists(base):
+                # 目录整个不见了：此时「全部缺少」很可能是配置/连接问题，
+                # 继续检测会把已发布文件全判成删除 → 中止，避免给客户端下发大量删除。
+                raise RuntimeError(
+                    f"服务端直接下发目录不存在：{base}\n"
+                    "为避免误把已发布文件全部当成「删除」下发，已中止检测。\n"
+                    "请检查「服务器设置」里的服务端根目录，或确认这些文件确实要删除。")
+            try:
+                rows = sftp.list_files_recursive_with_meta(
+                    base, max_workers=getattr(self.config, "scan_conns", 4),
+                    use_cache=False, strict=True)
+            except SFTPError as exc:
+                raise RuntimeError(
+                    f"读取服务端直接下发目录失败（{base}）：{exc}\n"
+                    "为避免把读不到的文件误判成「已删除」，已中止检测。") from exc
+            for rel, size, mtime in rows:
+                full = f"{top}/{rel}".strip("/")
+                if full in by_top[top]:
+                    out[full] = {"size": int(size), "mtime": int(mtime or 0)}
+            if progress_cb:
+                progress_cb(0, 0, f"已读取服务端 {top}/（{len(rows)} 个文件）")
+        return out
 
     def _scan_client_files(self, sftp, progress_cb=None) -> dict[str, dict]:
         """实时递归读取服务器 files_dir（client_files），返回 {相对路径: {size, mtime}}。
@@ -646,11 +772,13 @@ class TodoPage(QWidget):
         skip_note = (f"　已跳过 {skipped_n} 个「本次不发布」的文件（不参与检测）"
                      if skipped_n else "")
         cur_n = int(data.get("current_count") or 0)
+        srv_n = int(data.get("server_source_count") or 0)
         base_at = data.get("baseline_saved_at") or "无基线（首次发布将下发全部文件）"
-        scan_note = f"　（已实时读取服务器 {self.config.files_dir} 共 {cur_n} 个文件）"
+        scan_note = (f"　（已实时读取：客户端仓库 {cur_n - srv_n} 个文件、"
+                     f"服务端目录直接下发 {srv_n} 个文件）")
         if not rows:
             self.lbl_status.setText(
-                "未检测到需要下发给客户端的改动（服务器 client_files 与上次发布基线一致）。"
+                "未检测到需要下发给客户端的改动（服务器文件与上次发布基线一致）。"
                 f"　基线时间：{base_at}" + skip_note + scan_note)
         else:
             self.lbl_status.setText(
@@ -665,64 +793,83 @@ class TodoPage(QWidget):
     def _build_changes_tree(self, rows):
         """按检测结果重建改动树（只列要下发给客户端的内容）。
 
-        来源只有客户端文件目录 client_files —— 这就是「要发给客户端的东西」的
-        存放/下载区（服主新做的客户端模组、资源不能塞进服务端 mods，否则服务端会炸，
-        所以放这儿让客户端来下）。服务端 mods 是服务端自己加载模组的目录，
-        与「发不发客户端」无关，本页**不读它**（它的体检在「更新服务端」页的
-        「服务端模组归类」里做）。
+        来源有两处：
+
+        - 客户端文件目录 client_files：客户端文件仓库，模组/资源包/配置的客户端那份；
+        - 服务端运行目录（server_root）里只存一份、直接下发的文件（双端模组等）：
+          不再复制到 client_files，待办里记录服务端绝对路径，客户端直接从服务端下载。
         """
         self.changes_tree.blockSignals(True)
         self.changes_tree.clear()
 
-        group_client = QTreeWidgetItem([self.config.files_dir, "", ""])
-        group_client.setData(0, Qt.UserRole, {"kind": "group"})
-        group_client.setToolTip(
-            0, "这些文件来自客户端文件目录 client_files，是发布的来源。\n"
-               "发布后，客户端会从这里下载并安装到自己的游戏目录\n"
-               "（例如 client_files/mods/foo.jar → 客户端游戏目录 mods/foo.jar）。\n\n"
-               "其中 mods/ 下既有「仅客户端」模组，也有「双端」模组客户端要装的\n"
-               "那一份——两者都会下发给客户端。")
-        self.changes_tree.addTopLevelItem(group_client)
-        group_client.setExpanded(True)  # 必须在加入树之后设置，否则不生效
+        groups: dict[str, QTreeWidgetItem] = {}
+        specs = [
+            ("client", f"客户端文件目录 {self.config.files_dir}",
+             "这些文件来自客户端文件目录 client_files，是发布的来源。\n"
+             "发布后，客户端会从这里下载并安装到自己的游戏目录\n"
+             "（例如 client_files/mods/foo.jar → 客户端游戏目录 mods/foo.jar）。"),
+            ("server", f"服务端运行目录 {self.config.server_root}（只存一份，直接下发）",
+             "这些文件只存服务端一份（服务端运行目录，例如 server_root/mods）。\n"
+             "服务端需要它们运行，客户端也需要安装同一份；为避免重复存储，\n"
+             "不再复制到 client_files —— 待办里记录服务端上的路径，\n"
+             "客户端直接从服务端目录下载。"),
+        ]
+        for key, title, tip in specs:
+            group = QTreeWidgetItem([title, "", ""])
+            group.setData(0, Qt.UserRole, {"kind": "group", "root": key})
+            group.setToolTip(0, tip)
+            self.changes_tree.addTopLevelItem(group)
+            group.setExpanded(True)  # 必须在加入树之后设置，否则不生效
+            groups[key] = group
 
-        nodes: dict[str, QTreeWidgetItem] = {}
+        nodes: dict[tuple[str, str], QTreeWidgetItem] = {}
+        counts = {"client": 0, "server": 0}
         for r in rows:
+            root = r.get("root", "client")
+            if root not in groups:
+                root = "client"
+            counts[root] = counts.get(root, 0) + 1
+            group = groups[root]
             parts = r["rel"].split("/")
             parent_rel = ""
             parent_item: QTreeWidgetItem | None = None
             for part in parts[:-1]:
                 child_rel = f"{parent_rel}/{part}" if parent_rel else part
-                node = nodes.get(child_rel)
+                node_key = (root, child_rel)
+                node = nodes.get(node_key)
                 if node is None:
                     node = QTreeWidgetItem([part, "", ""])
                     node.setData(0, Qt.UserRole, {"rel": child_rel, "kind": "dir"})
                     if parent_item is None:
-                        group_client.addChild(node)
+                        group.addChild(node)
                     else:
                         parent_item.addChild(node)
-                    nodes[child_rel] = node
+                    nodes[node_key] = node
                 parent_rel = child_rel
                 parent_item = node
             desc = f"原名：{r['old_rel']}" if r.get("old_rel") else ""
             node = QTreeWidgetItem(
                 [parts[-1], CHANGE_LABELS.get(r["status"], r["status"]), desc])
             node.setData(0, Qt.UserRole,
-                         {"rel": r["rel"], "kind": "file",
+                         {"rel": r["rel"], "kind": "file", "root": root,
                           "status": r["status"], "size": r.get("size", 0),
                           "old_rel": r.get("old_rel", "")})
             if parent_item is None:
-                group_client.addChild(node)
+                group.addChild(node)
             else:
                 parent_item.addChild(node)
 
-        if not rows:
-            empty = QTreeWidgetItem(["（无改动）", "", "client_files 与上次发布基线一致"])
-            empty.setData(0, Qt.UserRole, {"kind": "group"})
+        # 某一来源本次没有改动时给一行灰色占位，避免只剩一个光秃秃的目录节点
+        for key, group in groups.items():
+            if counts.get(key):
+                continue
+            empty = QTreeWidgetItem(["（本来源无改动）", "", ""])
+            empty.setData(0, Qt.UserRole, {"kind": "group", "root": key})
             empty.setFlags(empty.flags() & ~Qt.ItemIsSelectable)
             gray = QBrush(QColor("#8a8a8a"))
             for col in range(3):
                 empty.setForeground(col, gray)
-            group_client.addChild(empty)
+            group.addChild(empty)
 
         self._apply_state_recursive_top()  # 恢复禁用状态与批注
         self._re_sort()                    # 排序 + 搜索过滤
@@ -1072,7 +1219,8 @@ class TodoPage(QWidget):
                 if d["rel"] not in self._state["disabled"]:
                     items.append({"rel": d["rel"], "status": d["status"],
                                   "size": d.get("size", 0),
-                                  "old_rel": d.get("old_rel", "")})
+                                  "old_rel": d.get("old_rel", ""),
+                                  "root": d.get("root", "client")})
             else:
                 for i in range(item.childCount()):
                     walk(item.child(i))
@@ -1106,6 +1254,8 @@ class TodoPage(QWidget):
                 line = f"改名 {it.get('old_rel', '')} → {rel}"
             else:
                 line = f"安装 {rel}" if it["status"] in ("new", "update") else f"删除 {rel}"
+            if it.get("root") == "server" and it["status"] in ("new", "update", "rename"):
+                line += "（源：服务端目录，只存一份）"
             note = self._state["notes"].get(rel, "")
             if note:
                 line += f"（{note}）"
@@ -1153,6 +1303,18 @@ class TodoPage(QWidget):
                         shared_tasks=None, progress_cb=None):
         manifest = TodoManifest.new(version)
         manifest.note = note
+        server_root = self.config.server_root
+        client_dir = self.config.files_dir
+
+        def source_abs_of(item: dict) -> str:
+            """「只存服务端一份」的文件：install 任务记录服务端运行目录的绝对路径。
+
+            客户端据此直接从服务端目录下载，不再需要 client_files 里的副本。
+            """
+            if item.get("root") == "server":
+                return SFTPManager.join(server_root, item["rel"])
+            return ""
+
         tasks = []
         for it in items:
             rel = it["rel"]
@@ -1172,6 +1334,7 @@ class TodoPage(QWidget):
                             and parts[0] in CATEGORY_LABELS else "other")
                 tasks.append(TaskItem(
                     action="install", category=category, target=rel, source=rel,
+                    source_abs=source_abs_of(it),
                     description=note_desc or "改名（安装新文件）",
                     optional=optional, silent=silent))
                 continue
@@ -1181,6 +1344,7 @@ class TodoPage(QWidget):
             if it["status"] in ("new", "update"):
                 tasks.append(TaskItem(
                     action="install", category=category, target=rel, source=rel,
+                    source_abs=source_abs_of(it),
                     description=note_desc or "来自服务端改动检测",
                     optional=optional, silent=silent))
             else:
@@ -1202,14 +1366,18 @@ class TodoPage(QWidget):
         total = len(tasks) + 1
         with SFTPManager(self.config.host(), self.config.port(),
                          self.config.username(), self.config.password()) as sftp:
-            client_dir = self.config.files_dir
-            # 发布前核对：检测结果里的源文件必须真的存在于服务器 files_dir 且大小一致。
-            # （防止「检测完 → 文件又被别的途径删掉/改掉」时发布出客户端下载不到的坏任务。）
+            # 发布前核对：检测结果里的源文件必须真的存在于服务器上且大小一致。
+            # 源位置取决于文件存放处：客户端仓库（client_files）或服务端运行目录
+            # （只存一份的双端文件）。防止「检测完 → 文件又被别的途径删掉/改掉」
+            # 时发布出客户端下载不到的坏任务。
             missing, resized = [], []
             for it in items:
                 if it["status"] not in ("new", "update", "rename"):
                     continue
-                remote = TodoManifest.remote_source_path(sftp, client_dir, it["rel"])
+                if it.get("root") == "server":
+                    remote = SFTPManager.join(server_root, it["rel"])
+                else:
+                    remote = TodoManifest.remote_source_path(sftp, client_dir, it["rel"])
                 rsize = sftp.file_size(remote)
                 if rsize < 0:
                     missing.append(it["rel"])
@@ -1258,12 +1426,15 @@ class TodoPage(QWidget):
             active = [it for it in items if it["status"] in ("new", "update", "rename")]
             hashes: dict[str, str] = {}
             if active:
+                def active_source(it: dict) -> str:
+                    if it.get("root") == "server":
+                        return SFTPManager.join(server_root, it["rel"])
+                    return TodoManifest.remote_source_path(sftp, client_dir, it["rel"])
+
                 hashes = hash_remote_parallel(
                     sftp, self.config.host(), self.config.port(),
                     self.config.username(), self.config.password(),
-                    [(it["rel"],
-                      TodoManifest.remote_source_path(sftp, client_dir, it["rel"]))
-                     for it in active],
+                    [(it["rel"], active_source(it)) for it in active],
                     workers=getattr(self.config, "scan_conns", 4))
             for it in items:
                 rel = it["rel"]

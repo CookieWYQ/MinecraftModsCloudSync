@@ -38,6 +38,7 @@ from app_common.auto_sync import (
     save_policy,
     scan_remote,
 )
+from app_common.client_sources import load as load_client_sources
 from app_common.logger import get_logger
 from app_common.sftp import SFTPManager
 from app_common.worker import Worker
@@ -257,6 +258,7 @@ class AutoSyncPage(QWidget):
             "password": self.config.password(),
             "todo_dir": self.config.todo_dir,
             "files_dir": self.config.files_dir,
+            "server_root": self.config.server_root,
             "scan_conns": getattr(self.config, "scan_conns", 4),
         }
 
@@ -384,6 +386,10 @@ class AutoSyncPage(QWidget):
         policy = json.loads(policy_json)
         with SFTPManager(info["host"], info["port"],
                          info["username"], info["password"]) as sftp:
+            # 「只存服务端一份、直接下发」的文件由服务端自动带入，无需手填：
+            # 客户端据此从服务端运行目录（server_root）读取这些文件。
+            policy["server_files"] = sorted(
+                load_client_sources(sftp, info["todo_dir"]), key=str.lower)
             saved = save_policy(sftp, info["todo_dir"], policy)
         return json.dumps(saved, ensure_ascii=False)
 
@@ -415,6 +421,8 @@ class AutoSyncPage(QWidget):
             f"总开关：{state}",
             f"白名单：{len(saved.get('include') or [])} 条",
             f"排除：{len(saved.get('exclude') or [])} 条",
+            f"服务端直接下发（自动带入，无需手填）："
+            f"{len(saved.get('server_files') or [])} 个文件",
             "",
             "客户端还需在界面上打开「自动同步」开关，并按自己的间隔检测。",
         ]
@@ -459,8 +467,13 @@ class AutoSyncPage(QWidget):
                 raise RuntimeError(
                     f"客户端文件目录不存在：{info['files_dir']}\n"
                     f"请先在「服务器设置」中检查「客户端文件目录」。")
+            policy["server_files"] = sorted(
+                load_client_sources(sftp, info["todo_dir"]), key=str.lower)
             files = scan_remote(sftp, info["files_dir"], policy, progress_cb,
-                                workers=info.get("scan_conns", 4))
+                                workers=info.get("scan_conns", 4),
+                                server_root=info.get("server_root") or "")
+        server_n = sum(1 for meta in files.values()
+                       if meta.get("root") == "server")
         by_top: dict[str, list[int]] = {}
         for rel, meta in files.items():
             top = rel.split("/", 1)[0] if "/" in rel else "(根目录文件)"
@@ -470,6 +483,7 @@ class AutoSyncPage(QWidget):
         total_bytes = sum(int(meta.get("size") or 0) for meta in files.values())
         return json.dumps({
             "count": len(files),
+            "server_count": server_n,
             "bytes": total_bytes,
             "by_top": by_top,
             "samples": sorted(files, key=str.lower)[:40],
@@ -493,7 +507,12 @@ class AutoSyncPage(QWidget):
             data = {}
         count = int(data.get("count") or 0)
         total_bytes = int(data.get("bytes") or 0)
+        server_count = int(data.get("server_count") or 0)
         lines = [f"同步范围内共 {count} 个文件，合计 {_fmt_size(total_bytes)}。"]
+        if server_count:
+            lines.append(
+                f"其中 {server_count} 个只存服务端一份（双端文件），"
+                f"客户端将从服务端运行目录（{self.config.server_root}）读取。")
         by_top = data.get("by_top") or {}
         if by_top:
             lines.append("")

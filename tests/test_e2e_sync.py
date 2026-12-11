@@ -224,7 +224,8 @@ try:
 
     c2s_send(page)
     assert remote_exists("mods/both-mod-1.0.jar")
-    assert remote_exists("client_files/mods/both-mod-1.0.jar")
+    assert not remote_exists("client_files/mods/both-mod-1.0.jar"), \
+        "双端模组只应存服务端一份（客户端从服务端目录直接下载）"
     assert remote_exists("mods/server-only-1.0.jar")
     assert not remote_exists("client_files/mods/server-only-1.0.jar"), \
         "仅服务端模组绝不能进 client_files（会导致客户端多装模组）"
@@ -233,7 +234,10 @@ try:
     assert remote_exists("client_files/mods/client-only-1.0.jar")
     assert remote_exists("client_files/resourcepacks/MyPack.zip")
     assert remote_exists("client_files/config/mymod.toml")
-    print("C2S 目标分流正确")
+    with SFTPManager(host, port, SFTP_USER, SFTP_PASS) as sftp:
+        sources = json.loads(sftp.read_text("/todo/client_sources.json"))["files"]
+    assert sources == ["mods/both-mod-1.0.jar"], sources
+    print("C2S 目标分流正确（双端只存一份 + 分发清单已登记）")
 
     # ---------- 2. S2C：对比发布基线，生成待办 ----------
     log_step("2. S2C 首次检测 + 发布")
@@ -245,12 +249,20 @@ try:
                 "resourcepacks/MyPack.zip", "config/mymod.toml"}
     assert rels == expected, f"S2C 首轮应列出全部客户端文件，实际 {sorted(rels)}"
     assert all(r["status"] == "new" for r in rows)
+    by_rel = {r["rel"]: r for r in rows}
+    assert by_rel["mods/both-mod-1.0.jar"]["root"] == "server"
+    assert by_rel["mods/client-only-1.0.jar"]["root"] == "client"
+    assert payload["server_source_count"] == 1, payload
 
     items, _ = s2c_publish(todo, "v1")
     manifest = manifest_remote()
     tasks = {(t["action"], t["target"], t["source"]) for t in manifest["tasks"]}
     for rel in expected:
         assert ("install", rel, rel) in tasks, f"待办缺少 install 任务: {rel}"
+    abs_by_target = {t["target"]: t.get("source_abs", "") for t in manifest["tasks"]}
+    assert abs_by_target["mods/both-mod-1.0.jar"] == "/mods/both-mod-1.0.jar", \
+        abs_by_target
+    assert abs_by_target["mods/client-only-1.0.jar"] == "", abs_by_target
     publish_snap = load_snapshot(server_cfg.current_id(), "publish")
     assert len(publish_snap["files"]) == 4, publish_snap
 
@@ -329,22 +341,23 @@ try:
     print("外部新增文件已被检测、发布、安装")
 
     # ---------- 6. 绕过工具替换同名同大小文件 ----------
-    log_step("6. 外部替换同名同大小文件（靠哈希发现）")
+    log_step("6. 外部替换同名同大小文件（靠哈希发现；文件只存服务端一份）")
     target_rel = "mods/both-mod-1.0.jar"
-    old = read_remote("client_files/" + target_rel)
+    old = read_remote(target_rel)  # 双端文件只在服务端运行目录里存一份
     new_content = b"Z" * len(old)
     assert new_content != old
     time.sleep(1.1)  # 保证修改时间变化
-    write_remote("client_files/" + target_rel, new_content)
+    write_remote(target_rel, new_content)
     payload = s2c_detect(todo)
     upd = [r for r in payload["rows"] if r["rel"] == target_rel]
     assert upd and upd[0]["status"] == "update", \
         f"同名同大小内容替换漏检: {payload['rows']}"
+    assert upd[0]["root"] == "server", upd
     s2c_publish(todo, "v1")
     result4 = client_check(client_cfg)
     client_apply(client_cfg, result4["manifest"])
     assert_game_has(target_rel, new_content)
-    print("同大小内容替换已被哈希识别并同步")
+    print("同大小内容替换已被哈希识别并同步（从服务端运行目录下载）")
 
     # ---------- 7. 绕过工具删除文件 ----------
     log_step("7. 外部途径删除文件")
@@ -368,7 +381,9 @@ try:
     s2c_detect(todo)
     items = todo._collect_publish_items()
     assert items
-    os.remove(remote("client_files", "mods", "guard-mod-1.0.jar"))  # 检测完又被删
+    guard = next(it for it in items if it["rel"] == "mods/guard-mod-1.0.jar")
+    assert guard.get("root") == "server", guard
+    os.remove(remote("mods", "guard-mod-1.0.jar"))  # 检测完又被删（双端文件只存服务端一份）
     try:
         todo._publish_worker("v1", items, {}, {}, "e2e", False, False, [])
         raise AssertionError("源文件缺失时发布本应中止")

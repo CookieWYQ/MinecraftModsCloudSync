@@ -5,8 +5,8 @@
 1. 启动程序与每次上传后，自动读取服务端目录树（server_root）创建快照（本地保存，作为对比基线）；
 2. 自动对比本地新客户端 vs 快照，展示「客户端有而服务端没有/不一致」的差异；
 3. 差异树支持：排除规则（logs/cache 等）、同步范围（只扫挑出来的文件夹/文件）、搜索、排序（名称/大小/类型/时间）、右键复制与设置发送目标；
-4. 发送目标：双端（服务端+客户端）/ 服务端 / 客户端 / 跳过；
-   标注为「客户端模组」的文件默认只发客户端；
+4. 发送目标：双端（只存服务端一份，客户端从服务端目录下载）/ 服务端 / 客户端 / 跳过；
+   标注为「客户端模组」的文件默认只发客户端；同一文件绝不两边各存一份（重复副本会被列出清理）；
 5. 人工追加需要上传的文件（从本地浏览 / 双击远程文件树）；
 6. 发送：按目标执行 增加/替换/删除，完成后自动重建快照。
 """
@@ -38,6 +38,8 @@ from PySide6.QtWidgets import (
 )
 
 from app_common import mod_online, winutil
+from app_common.auto_sync import sync_policy_server_files
+from app_common.client_sources import update as update_client_sources
 from app_common.file_hash import hash_file_cached, hash_remote_parallel
 from app_common.history import HistoryStore
 from app_common.logger import get_logger
@@ -84,9 +86,12 @@ log = get_logger("server.remote_page")
 STATUS_LABELS = {"new": "新增（上传）", "update": "修改（覆盖上传）",
                  "server": "服务端独有（可删除）",
                  "obsolete": "删除（旧版残留）", "junk": "删除（临时/备份）",
-                 "same": "已一致", "rename": "改名（上传）"}
+                 "same": "已一致", "rename": "改名（上传）",
+                 "dup": "重复副本（清理）",
+                 "dup_conflict": "重复副本（内容不同）"}
 STATUS_COLORS = {"new": "#2e9e5b", "update": "#e08c3a", "rename": "#1e88e5",
-                 "server": "#888888", "obsolete": "#e53935", "junk": "#e53935"}
+                 "server": "#888888", "obsolete": "#e53935", "junk": "#e53935",
+                 "dup": "#c07a1f", "dup_conflict": "#e53935"}
 STATUS_TIPS = {
     "new": "本地有、服务器没有：上传后服务器新增该文件",
     "update": "两边都有但内容不同：上传后覆盖服务器上的旧内容",
@@ -95,6 +100,10 @@ STATUS_TIPS = {
     "obsolete": "同一模组的旧版本：勾选后从服务器删除",
     "junk": "临时/备份文件：勾选后清理",
     "same": "两边内容一致，无需处理",
+    "dup": "同一个文件在服务端 mods 与客户端仓库各存一份：勾选后删掉多余的那份，"
+           "只保留一份（双端文件留服务端那份，客户端从服务端下载）",
+    "dup_conflict": "重复副本的内容不一致（大小或哈希不同）：默认不勾选，请先人工核对"
+                    "哪份才是最新的，避免误删",
 }
 
 # 「最新版本」列的状态配色：有新版本最需要引起注意，未查到保持灰色不喧宾夺主
@@ -108,7 +117,7 @@ TARGET_LABELS = {"both": "双端", "client": "客户端", "server": "服务端",
 
 # 运行环境判定出来的发送目标 → 提示里的说明文字（unknown / none 也要讲清楚）
 _TARGET_ENV_LABELS = {
-    "both": "双端（服务端 mods 与 client_files/mods 各一份）",
+    "both": "双端（只存服务端 mods 一份，客户端从服务端下载）",
     "client": "仅客户端（只发 client_files/mods）",
     "server": "仅服务端（只发服务端 mods）",
     "none": "两侧都不必装（不发送）",
@@ -792,6 +801,20 @@ class RemoteFilePage(QWidget):
                 meta = files.get(k)
                 if (meta is not None and meta["size"] == linfo["size"]):
                     need.append(k)
+        # 单份存储：历史遗留的重复副本（同一文件在两个位置各一份）要清理时，
+        # 必须确认两份内容一致才安全删除多余的那份 → 顺手把「另一个位置」的
+        # 同大小副本也纳入哈希计算（只针对确实存在双份的路径，开销很小）。
+        for rel, linfo in local.items():
+            target, _ = self._effective_target(rel)
+            if target == "skip":
+                continue
+            expected = set(self._remote_keys_of(rel, target))
+            for k in (rel, f"client_files/{rel}"):
+                if k in expected or k in need:
+                    continue
+                meta = files.get(k)
+                if meta is not None and meta["size"] == linfo["size"]:
+                    need.append(k)
         new_rels = [r for r in local
                     if not any(k in files for k in
                                self._remote_keys_of(r, self._effective_target(r)[0]))]
@@ -837,14 +860,18 @@ class RemoteFilePage(QWidget):
         self.lbl_status.setText(fmt_progress(current, total, message, "扫描进度"))
 
     def _remote_keys_of(self, rel: str, target: str) -> tuple[str, ...]:
-        """文件在服务端快照中的可能位置键：
-        client → client_files/rel（必须在该位置）；
-        server/both → 服务端根 rel 为主，both 的 client_files 副本为可选（任一存在即算已同步）。
+        """文件在服务端快照中的**应有位置**（单份存储）：
+
+        - ``client`` → 只在客户端文件仓库 ``client_files/rel``；
+        - ``server`` / ``both`` → 只在服务端运行目录 ``rel``。
+
+        「双端」不再两边各存一份：服务端必须加载它，所以放服务端目录；
+        客户端改从服务端目录直接下载（待办清单里记录绝对路径）。
+        另一个位置上的同名文件属于「重复副本」，由 ``_diff_local`` 单独列出来清理。
         """
         if target == "client":
             return (f"client_files/{rel}",)
-        return (rel, f"client_files/{rel}")
-
+        return (rel,)
     def _diff_status(self, rel: str, target: str, size: int, hash_val: str | None,
                      snapshot_files: dict) -> tuple[str | None, int]:
         """对比文件在快照中的状态：None=已同步 / new=需要上传 / update=需要更新。
@@ -868,11 +895,11 @@ class RemoteFilePage(QWidget):
         return None, remote_size
 
     def _diff_local(self, snapshot_files: dict, local: dict) -> list:
-        """本地文件 vs 服务端快照对比：新增 / 更新 / 改名 / 旧版残留 / 仅服务器。
+        """本地文件 vs 服务端快照对比：新增 / 更新 / 改名 / 旧版残留 / 仅服务器 / 重复副本。
 
-        按目标类型找对应位置：客户端模组（client）对比 client_files/ 下，
-        服务端/双端以服务端根目录为准（双端副本任一存在即视为已同步），
-        避免把服务端已有但 client_files 未补的文件误判为新增。
+        按目标类型找对应位置（单份存储）：客户端模组（client）对比 client_files/ 下，
+        服务端/双端以服务端根目录为准；同一文件在两个位置各存一份的（历史遗留）
+        单独列成「重复副本」清理，保证只留一份。
         本地新增文件与服务端独有文件内容相同（大小 + 哈希一致）→ 判定为「改名」。
         """
         rows = []
@@ -952,10 +979,56 @@ class RemoteFilePage(QWidget):
                                     else "server"),
                          "manual": False})
 
+        # 重复副本（历史遗留）：同一个模组文件在「服务端 mods」和「client_files/mods」
+        # 里各存一份。单份存储的目标是每个文件只留一份：
+        # - 目标为「客户端」→ 服务端那份是多余的（且会被服务端加载，风险更大）；
+        # - 其余（服务端 / 双端）→ 客户端仓库那份多余，客户端改从服务端目录直接下载。
+        # 已被旧版残留 / 改名 / 新增更新等行覆盖的路径不再单列（那些操作会各删一份）。
+        handled = {r["rel"] for r in rows}
+        dup_keys: set[str] = set()
+        for key in sorted(snapshot_files):
+            if not key.startswith("client_files/"):
+                continue
+            plain = key[len("client_files/"):]
+            if plain not in snapshot_files or not plain.startswith("mods/"):
+                continue
+            name = plain.rsplit("/", 1)[-1].lower()
+            if not (name.endswith(".jar") or name.endswith(".jar.disabled")):
+                continue
+            if plain in handled or key in handled:
+                continue
+            target, manual = self._effective_target(plain)
+            if target == "skip" or self._is_skipped(plain):
+                continue
+            server_meta = snapshot_files[plain]
+            client_meta = snapshot_files[key]
+            side = "server" if target == "client" else "client"
+            keep_meta = client_meta if side == "server" else server_meta
+            drop_meta = server_meta if side == "server" else client_meta
+            hash_known = bool(server_meta.get("hash") and client_meta.get("hash"))
+            same_size = server_meta["size"] == client_meta["size"]
+            same_hash = (not hash_known
+                         or server_meta.get("hash") == client_meta.get("hash"))
+            if same_size and same_hash:
+                status = "dup"
+                checked = True
+            else:
+                status = "dup_conflict"
+                checked = False
+            dup_keys.add(plain)
+            dup_keys.add(key)
+            rows.append({"rel": plain, "status": status,
+                         "size": drop_meta["size"],
+                         "remote_size": keep_meta["size"],
+                         "mtime": 0, "target": target, "manual": manual,
+                         "dup_side": side, "checked": checked})
+
         matched_x = set(matched.values())
         for rel in sorted(snapshot_files):
             if rel in local or rel in flagged or rel in matched_x:
                 continue
+            if rel in dup_keys:
+                continue  # 重复副本已单独列行清理，不再列成「服务端独有」
             # client_files/ 下的文件对应本地同路径（去掉前缀），本地存在 → 已同步，不是服务端独有
             if rel.startswith("client_files/"):
                 if rel[len("client_files/"):] in local:
@@ -1034,7 +1107,8 @@ class RemoteFilePage(QWidget):
         self.lbl_snapshot.setText(
             f"服务端快照：{saved_at or '—'}"
             f"（{'范围内' if scope else ''}{repo_count} 个文件）")
-        self._rows = [dict(r, checked=(r["status"] != "server")) for r in rows]
+        self._rows = [dict(r, checked=r.get("checked", r["status"] != "server"))
+                      for r in rows]
         self._refresh_tree()
         new_n = sum(1 for r in self._rows if r["status"] == "new")
         upd_n = sum(1 for r in self._rows if r["status"] == "update")
@@ -1272,7 +1346,8 @@ class RemoteFilePage(QWidget):
             node.setData(0, Qt.UserRole, {
                 "rel": r["rel"], "kind": "file", "status": r["status"],
                 "target": r.get("target", "both"), "old_rel": r.get("old_rel", ""),
-                "size": r.get("size", 0), "mtime": r.get("mtime", 0), "ftype": ftype})
+                "size": r.get("size", 0), "mtime": r.get("mtime", 0), "ftype": ftype,
+                "dup_side": r.get("dup_side", "")})
             node.setToolTip(2, self._target_tooltip(r))  # 目标判断依据（手动标注）
             node.setToolTip(6, env_tip)  # 分析结果列：判断依据/未检测到提示
             self._paint_version(node, r["rel"])  # 最新版本列（文本 / 提示 / 配色）
@@ -1281,7 +1356,8 @@ class RemoteFilePage(QWidget):
                 node.setToolTip(1, f"原名：{r['old_rel']}")
             parent_item.addChild(node)
             # 新增/更新/旧版残留/仅服务器：可勾选；旧版残留、仅服务器=删除
-            if r["status"] in ("new", "update", "rename", "server", "obsolete", "junk"):
+            if r["status"] in ("new", "update", "rename", "server", "obsolete",
+                               "junk", "dup", "dup_conflict"):
                 node.setFlags(node.flags() | Qt.ItemIsUserCheckable)
                 node.setCheckState(0, Qt.Checked if r.get("checked") else Qt.Unchecked)
             else:
@@ -1302,21 +1378,26 @@ class RemoteFilePage(QWidget):
         new_n = sum(1 for r in self._rows if r["status"] == "new")
         upd_n = sum(1 for r in self._rows if r["status"] == "update")
         checked_n = sum(1 for r in self._rows
-                        if r.get("checked") and r["status"] in ("new", "update")
-                        and r.get("target") != "skip")
+                        if r.get("checked") and r["status"] != "skip")
         obs_n = sum(1 for r in self._rows if r["status"] == "obsolete")
         junk_n = sum(1 for r in self._rows if r["status"] == "junk")
         server_n = sum(1 for r in self._rows if r["status"] == "server")
+        dup_rows = [r for r in self._rows if r["status"] == "dup"]
+        dup_conflict_n = sum(1 for r in self._rows if r["status"] == "dup_conflict")
+        dup_bytes = sum(int(r.get("size") or 0) for r in dup_rows)
         tip = ("，服务端独有已隐藏" if server_n and not show_server else
                f"，服务端独有 {server_n}（可勾选删除）" if show_server else "")
         self.lbl_summary.setText(
             f"共 {len(self._rows)} 项：新增上传 {new_n}、修改覆盖 {upd_n}"
             f"{f'、删除 {obs_n}（旧版残留，默认勾选）' if obs_n else ''}"
             f"{f'、删除 {junk_n}（临时/备份，默认勾选）' if junk_n else ''}"
+            f"{f'、重复副本 {len(dup_rows)}（清理后只留一份，约 {fmt_size(dup_bytes)}）' if dup_rows else ''}"
+            f"{f'、重复（内容不同）{dup_conflict_n}（需人工核对）' if dup_conflict_n else ''}"
             f"、待发送 {checked_n}{tip}"
             f"　｜　{self._scope_text()}"
-            "（目标：双端=服务端+客户端；客户端=只进 "
-            f"{self.config.files_dir} 下的客户端目录。鼠标悬停「状态」「目标」列可看判定依据）")
+            "（目标：双端=只存服务端一份、客户端从服务端下载；客户端=只进 "
+            f"{self.config.files_dir}；服务端=只进服务端 mods。"
+            "鼠标悬停「状态」「目标」列可看判定依据）")
 
     def _update_tree_targets(self):
         """标注后仅刷新目标列与文件夹目标，不重建树（保持展开/滚动状态）。"""
@@ -1349,7 +1430,8 @@ class RemoteFilePage(QWidget):
             return "自动判定（上传前环境检测纠正）：按模组运行环境改到该去的位置\n" \
                    "（右键「恢复自动标注」可撤销）"
         if "/" not in rel:
-            return "自动判定：客户端根目录下的散文件 → 双端"
+            return ("自动判定：客户端根目录下的散文件 → 双端\n"
+                    "双端只存服务端一份，客户端通过待办从服务端目录下载")
         fname = rel.rsplit("/", 1)[-1].lower()
         top = rel.split("/", 1)[0]
         if top.lower() == "mods" and fname.endswith(".jar"):
@@ -1357,12 +1439,14 @@ class RemoteFilePage(QWidget):
                 return ("自动判定：文件名命中「客户端模组关键词」→ 仅客户端\n"
                         "发送前还会自动分析运行环境并纠正目标")
             return ("自动判定：未命中客户端模组关键词 → 双端\n"
+                    "双端只存服务端 mods 一份（服务端要加载），客户端从服务端目录下载；\n"
                     "发送前会自动分析运行环境：判定为「仅客户端」的模组会改发客户端目录")
         if not self._server_dirs_ok:
             return ("自动判定：未能读取服务端根目录列表（连接异常）→ 暂按双端\n"
                     "请点「重新扫描」再试；本次不会按目录结构判定")
         if top.lower() in self._server_dirs:
-            return f"自动判定：服务端文件仓库里有 {top}/ 目录（服务端在用）→ 双端"
+            return (f"自动判定：服务端文件仓库里有 {top}/ 目录（服务端在用）→ 双端\n"
+                    "双端只存服务端一份，客户端从服务端目录下载")
         return (f"自动判定：服务端文件仓库里没有 {top}/ 目录（服务端未在用）→ 仅客户端\n"
                 f"（不在服务端凭空建目录；要同时发到服务端请右键改为「双端」）")
 
@@ -2005,6 +2089,7 @@ class RemoteFilePage(QWidget):
         uploads=[(rel, target)]，deletes=[server_root 相对路径]，deletes_client=[files_dir 相对路径]，
         返回 (uploads, deletes, deletes_client, 旧版残留数量, 改名映射 {新 rel: 旧 rel})。
         改名 = 上传新文件 + 删除旧文件；client_files/ 前缀的删除走 files_dir。
+        重复副本（dup / dup_conflict）：按 dup_side 决定删服务端那份还是客户端那份。
         """
         root = self.review_tree.topLevelItem(0)
         if root is None:
@@ -2039,6 +2124,12 @@ class RemoteFilePage(QWidget):
                             deletes_client.append(old[len("client_files/"):])
                         else:
                             deletes.append(old)
+                elif status in ("dup", "dup_conflict"):
+                    # 重复副本：同一个文件在两个位置各存一份，勾选后删掉多余的那份
+                    if d.get("dup_side") == "server":
+                        deletes.append(d["rel"])
+                    else:
+                        deletes_client.append(d["rel"])
                 elif status in ("server", "obsolete", "junk"):
                     rel = d["rel"]
                     if rel.startswith("client_files/"):
@@ -2055,7 +2146,6 @@ class RemoteFilePage(QWidget):
         deletes = [r for r in deletes if r]
         deletes_client = [r for r in deletes_client if r]
         return uploads, deletes, deletes_client, obsolete_n, renames
-
     def _remove_rows(self):
         items = self.review_tree.selectedItems()
         if not items:
@@ -2453,6 +2543,12 @@ class RemoteFilePage(QWidget):
                 except Exception as exc:
                     log.warning("搬移失败 %s: %s", rel, exc)
                     failed.append(f"{rel}：{exc}")
+        if moved:
+            try:
+                update_client_sources(sftp, self.config.todo_dir,
+                                      remove=[f"mods/{rel}" for rel in moved])
+            except Exception as exc:
+                log.warning("更新客户端分发清单失败: %s", exc)
         return json.dumps({"moved": moved, "failed": failed}, ensure_ascii=False)
 
     def _on_tidy_move_done(self, ok: bool, msg: str):
@@ -2649,10 +2745,11 @@ class RemoteFilePage(QWidget):
         lines = []
         if uploads:
             server_n = sum(1 for _, t in uploads if t in ("server", "both"))
-            client_n = sum(1 for _, t in uploads if t in ("client", "both"))
+            client_n = sum(1 for _, t in uploads if t == "client")
             lines.append(f"【上传】共 {len(uploads)} 个文件")
-            lines.append(f"· 服务端 {self.config.server_root}：{server_n} 个")
-            lines.append(f"· 客户端 {self.config.files_dir}：{client_n} 个（双端会两边都放）")
+            lines.append(f"· 服务端 {self.config.server_root}：{server_n} 个"
+                         f"（双端只存这一份）")
+            lines.append(f"· 客户端 {self.config.files_dir}：{client_n} 个")
             if renames:
                 lines.append(f"· 其中改名 {len(renames)} 个（上传新文件名 + 删除旧文件）")
         del_n = len(deletes) + len(deletes_client)
@@ -2660,7 +2757,19 @@ class RemoteFilePage(QWidget):
             if obsolete_n:
                 lines.append(f"【删除】{del_n} 个文件（其中旧版残留 / 临时备份 {obsolete_n} 个）")
             else:
-                lines.append(f"【删除】{del_n} 个服务端独有 / 改名旧文件")
+                lines.append(f"【删除】{del_n} 个服务端独有 / 改名旧文件 / 重复副本")
+        dup_checked = [r for r in self._rows
+                       if r.get("checked") and r["status"] == "dup"]
+        dup_conflict_n = sum(1 for r in self._rows if r["status"] == "dup_conflict")
+        if dup_checked:
+            dup_bytes = sum(int(r.get("size") or 0) for r in dup_checked)
+            lines.append(
+                f"【清理重复副本】{len(dup_checked)} 个（同一文件不再两边各存一份，"
+                f"约 {fmt_size(dup_bytes)}）")
+        if dup_conflict_n:
+            lines.append(
+                f"注意：{dup_conflict_n} 个重复副本内容不一致，默认不勾选，"
+                "请先人工核对哪份最新")
         if self.config.history_enabled:
             max_mb = self.config.history_max_mb
             lines.append(
@@ -2718,65 +2827,88 @@ class RemoteFilePage(QWidget):
 
     def _send_worker(self, uploads, deletes, deletes_client, renames=None,
                      progress_cb=None) -> str:
-        """按目标上传：双端→服务端与 client_files 各一份，服务端→server_root，客户端→client_files。
+        """按目标上传/删除，并保证「一个文件只存一份」。
+
+        存放位置（单份存储）：
+        - 双端：只放服务端运行目录（server_root）；客户端从服务端目录直接下载，
+          不再复制到 client_files。上传后会清理客户端仓库里的同名旧副本；
+        - 服务端：只放 server_root；客户端仓库里的同名旧副本同样清理；
+        - 客户端：只放 files_dir；服务端 mods 里的同名旧副本同样清理。
+
+        清理重复副本时更新待办目录的「客户端分发清单」（client_sources.json）：
+        双端文件登记为「由服务端目录直接下发」，其余移除；并同步自动同步策略的
+        server_files，保证两条同步链路都从文件的唯一位置读取。
 
         删除分两类：deletes 删除 server_root 下的文件，deletes_client 删除 files_dir 下的文件
         （client_files/ 前缀 / 改名旧文件）。
         进度消息显示远程目标路径（相对服务端根目录），
         客户端的一律带 client_files 前缀，避免与本地相对路径混淆。
-        改名项（renames: 新 rel → 旧 rel）的进度显示为「改名 旧 → 新」，
-        而不是含糊的「上传」——它同时还要删掉旧文件。
+        改名项（renames: 新 rel → 旧 rel）的进度显示为「改名 旧 → 新」。
 
         开启了「历史版本」时：替换/删除前先把旧文件移动（或下载后上传）到
         `{files_dir}/.mc-sync-history`，再执行删除/上传；备份失败的条目会跳过，
         绝不在没有备份的情况下做破坏性操作。
         """
         renames = renames or {}
-
-        def steps_of(target: str) -> int:
-            return 2 if target == "both" else 1
-
-        total = sum(steps_of(t) for _, t in uploads) + len(deletes) + len(deletes_client)
+        total = len(uploads) * 2 + len(deletes) + len(deletes_client)
         root = self.config.local_mc_dir
         server_root = self.config.server_root
         client_dir = self.config.files_dir
+        todo_dir = self.config.todo_dir
         history_on = bool(self.config.history_enabled)
         keep_n = self.config.history_keep
         max_mb = self.config.history_max_mb
         archived = 0
         pruned: list[dict] = []
         skipped: list[str] = []
-        store = None
+        cleaned = 0
         done = 0
+        add_sources: list[str] = []
+        rm_sources: list[str] = []
+        store = None
         with SFTPManager(self.config.host(), self.config.port(),
                          self.config.username(), self.config.password()) as sftp:
             if history_on:
                 store = HistoryStore(sftp, client_dir)
             try:
+                def archive_before_write(remote: str, side: str, rel: str,
+                                         reason: str) -> bool:
+                    """替换/删除前备份旧文件；返回是否可以继续做破坏性操作。"""
+                    nonlocal archived
+                    if store is None:
+                        return True
+                    if store.archive(remote, side, rel, reason):
+                        archived += 1
+                        return True
+                    skipped.append(
+                        f"{self._remote_disp(remote)}（旧文件备份失败，已跳过）")
+                    return False
+
                 for rel, target in uploads:
                     local = os.path.join(root, rel)
                     old = renames.get(rel, "")
-                    for step_target, dest in (("server", server_root), ("client", client_dir)):
-                        if target != "both" and target != step_target:
+                    dest = client_dir if target == "client" else server_root
+                    side = "client" if target == "client" else "server"
+                    remote = TodoManifest.remote_source_path(sftp, dest, rel)
+                    if sftp.exists(remote) and not sftp.is_dir(remote):
+                        if not archive_before_write(remote, side, rel, "替换旧版"):
                             continue
-                        remote = TodoManifest.remote_source_path(sftp, dest, rel)
-                        if store is not None and sftp.exists(remote) and not sftp.is_dir(remote):
-                            if store.archive(remote, step_target, rel, "替换旧版"):
-                                archived += 1
-                            else:
-                                skipped.append(
-                                    f"{self._remote_disp(remote)}（旧文件备份失败，已跳过替换）")
-                                continue
-                        done += 1
-                        sftp.upload(local, remote)
-                        if progress_cb:
-                            if old:
-                                msg = (f"改名 {old} → {self._remote_disp(remote)}"
-                                       f"（{TARGET_LABELS.get(target, target)}）")
-                            else:
-                                msg = (f"上传 {self._remote_disp(remote)}"
-                                       f"（{TARGET_LABELS.get(target, target)}）")
-                            progress_cb(done, total, msg)
+                    done += 1
+                    sftp.upload(local, remote)
+                    if target == "both":
+                        add_sources.append(rel)
+                    else:
+                        rm_sources.append(rel)
+                    if progress_cb:
+                        label = TARGET_LABELS.get(target, target)
+                        if old:
+                            msg = (f"改名 {old} → {self._remote_disp(remote)}"
+                                   f"（{label}）")
+                        else:
+                            msg = (f"上传 {self._remote_disp(remote)}"
+                                   f"（{label}）")
+                        progress_cb(done, total, msg)
+
                 rename_olds = {o[len("client_files/"):] if o.startswith("client_files/") else o
                                for o in renames.values()}
                 for rel, is_client in ([(r, False) for r in deletes]
@@ -2790,19 +2922,69 @@ class RemoteFilePage(QWidget):
                     remote = TodoManifest.remote_source_path(sftp, dest, rel)
                     if sftp.is_dir(remote):
                         sftp.delete_dir(remote)
-                    elif store is not None:
-                        reason = "改名旧文件" if rel in rename_olds else "删除旧文件"
-                        if store.archive(remote, "client" if is_client else "server",
-                                         rel, reason):
-                            archived += 1
-                        else:
-                            skipped.append(
-                                f"{self._remote_disp(remote)}（旧文件备份失败，已跳过删除）")
                     else:
-                        sftp.delete(remote)
+                        reason = "改名旧文件" if rel in rename_olds else "删除旧文件"
+                        if not archive_before_write(
+                                remote, "client" if is_client else "server",
+                                rel, reason):
+                            continue
+                        if store is None:
+                            sftp.delete(remote)
+                    if is_client:
+                        # 删掉的是客户端仓库那份：若服务端运行目录里还有同一文件，
+                        # 说明它现在是「只存服务端一份、直接下发」→ 登记分发清单，
+                        # 而不是从清单里移除（否则发布待办会以为它被删了）。
+                        other = TodoManifest.remote_source_path(sftp, server_root, rel)
+                        keep_server = (sftp.exists(other)
+                                       and not sftp.is_dir(other)
+                                       and self._effective_target(rel)[0] == "both")
+                        if keep_server:
+                            add_sources.append(rel)
+                        else:
+                            rm_sources.append(rel)
+                    else:
+                        rm_sources.append(rel)
                     if progress_cb:
                         head = "改名：删除旧文件" if rel in rename_olds else "删除"
                         progress_cb(done, total, f"{head} {self._remote_disp(remote)}")
+
+                # 单份存储：清理「另一个位置」上的同名副本。
+                # 例子：双端模组以前在 client_files/mods 里还留着一份 → 删掉它，
+                # 客户端改从服务端 mods 下载；客户端模组误传进服务端 mods → 删掉服务端那份。
+                already_deleted = ({(True, r) for r in deletes_client}
+                                   | {(False, r) for r in deletes})
+                for rel, target in uploads:
+                    if "/" not in rel:
+                        continue
+                    if target == "client":
+                        other_dir, other_is_client, side = server_root, False, "server"
+                        reason = "客户端模组不应留在服务端"
+                    else:  # both / server：客户端仓库那份是多余的
+                        other_dir, other_is_client, side = client_dir, True, "client"
+                        reason = "双端文件只存服务端一份"
+                    if (other_is_client, rel) in already_deleted:
+                        continue
+                    remote = TodoManifest.remote_source_path(sftp, other_dir, rel)
+                    if not sftp.exists(remote) or sftp.is_dir(remote):
+                        continue
+                    if not archive_before_write(remote, side, rel, reason):
+                        continue
+                    if store is None:
+                        sftp.delete(remote)
+                    cleaned += 1
+                    done += 1
+                    if progress_cb:
+                        progress_cb(done, total,
+                                    f"清理重复副本 {self._remote_disp(remote)}")
+
+                # 更新「客户端分发清单」：双端文件 → 服务端目录直接下发；其余移除。
+                try:
+                    final_sources = update_client_sources(
+                        sftp, todo_dir, add=add_sources, remove=rm_sources)
+                    sync_policy_server_files(sftp, todo_dir, final_sources)
+                except Exception as exc:
+                    log.warning("更新客户端分发清单失败（服务端文件已处理）: %s", exc)
+
                 if store is not None:
                     pruned = store.prune(keep_n, max_mb)
             finally:
@@ -2812,6 +2994,12 @@ class RemoteFilePage(QWidget):
                     except Exception as exc:
                         log.warning("保存历史索引失败: %s", exc)
         parts = [f"已上传 {len(uploads)} 个、删除 {len(deletes) + len(deletes_client)} 个。"]
+        if cleaned:
+            parts.append(
+                f"单份存储：清理了 {cleaned} 个「另一个位置」上的重复副本"
+                f"（同一文件不再两边各存一份，客户端改从唯一位置读取）。")
+        if add_sources:
+            parts.append(f"客户端分发清单：{len(add_sources)} 个文件由服务端目录直接下发。")
         if store is not None:
             parts.append(
                 f"历史版本：备份 {archived} 个旧文件"
@@ -2824,7 +3012,6 @@ class RemoteFilePage(QWidget):
                 f"有 {len(skipped)} 个文件因备份失败已跳过（未做破坏性操作）：\n"
                 + "\n".join(skipped[:20]))
         return "\n".join(parts)
-
     def _on_progress(self, current, total, message):
         self.lbl_status.setText(fmt_progress(current, total, message, "发送进度"))
 

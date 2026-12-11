@@ -26,6 +26,10 @@ class TaskItem:
     category: str = "mods"            # mods | resourcepacks | config | other
     target: str = ""                  # 游戏目录内相对路径，如 mods/foo.jar
     source: str = ""                  # install/download 时的源相对路径
+    # install 任务的源文件在服务端运行目录（server_root）里时的绝对路径。
+    # 用于「双端」文件：只存服务端一份，客户端直接从服务端目录下载，不复制到客户端仓库。
+    # 为空表示源文件在客户端文件仓库（files_dir）下，按 source 相对路径查找。
+    source_abs: str = ""
     description: str = ""             # 说明
     optional: bool = False            # 可选任务：客户端应用时可勾选跳过
     silent: bool = False              # 静默任务：客户端后台应用，不弹窗打扰
@@ -39,6 +43,7 @@ class TaskItem:
             category=d.get("category", "mods"),
             target=d.get("target", ""),
             source=d.get("source", ""),
+            source_abs=d.get("source_abs", "") or "",
             description=d.get("description", ""),
             optional=bool(d.get("optional", False)),
             silent=bool(d.get("silent", False)),
@@ -163,6 +168,18 @@ class TodoManifest:
         source = source.replace("\\", "/").strip("/")
         return SFTPManager.join(files_dir, source)
 
+    @staticmethod
+    def task_source_remote(task: "TaskItem", files_dir: str) -> str:
+        """install 任务源文件的远程绝对路径。
+
+        - ``source_abs`` 非空 → 直接用（源文件在服务端运行目录里，只存一份）；
+        - 否则 → ``files_dir`` + ``source``（客户端文件仓库，老清单的默认位置）。
+        """
+        if getattr(task, "source_abs", ""):
+            return str(task.source_abs).replace("\\", "/")
+        source = (task.source or task.target).replace("\\", "/").strip("/")
+        return SFTPManager.join(files_dir, source)
+
 
 def make_task(action: str, category: str, filename: str, description: str = "",
               source: str = "") -> TaskItem:
@@ -194,9 +211,13 @@ def manifest_signature(manifest: "TodoManifest") -> str:
     """
     payload = {
         "version": manifest.version,
+        # source_abs 只在非空时参与指纹：老清单（全部在客户端仓库）的指纹保持不变，
+        # 客户端升级后不会把「同一份清单」误判成新更新而重复下载。
         "tasks": sorted(
             [t.action, t.category, t.target, t.source,
-             bool(t.optional), bool(t.silent)] for t in manifest.tasks),
+             bool(t.optional), bool(t.silent)]
+            + ([t.source_abs] if t.source_abs else [])
+            for t in manifest.tasks),
         "settings": sorted([str(k), str(v)]
                            for k, v in (manifest.settings or {}).items()),
     }
