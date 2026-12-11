@@ -5,7 +5,7 @@ import os
 from datetime import datetime
 
 from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QIcon
+from PySide6.QtGui import QAction, QBrush, QColor, QDragEnterEvent, QDropEvent, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QGridLayout,
-    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -25,6 +24,7 @@ from PySide6.QtWidgets import (
     QProgressDialog,
     QPushButton,
     QSpinBox,
+    QSizePolicy,
     QStackedWidget,
     QSystemTrayIcon,
     QTableWidget,
@@ -51,7 +51,6 @@ from app_common.profile import (
 from app_common.settings_dialog import SettingsDialog
 from app_common.single_instance import _activate_msg_id
 from app_common.tasks import (
-    ACTION_LABELS,
     CATEGORY_LABELS,
     TodoManifest,
     manifest_signature,
@@ -86,7 +85,15 @@ from ..engine import (
 
 log = get_logger("client.main_window")
 
-COLUMNS = ["操作", "分类", "目标文件", "说明"]
+COLUMNS = ["变更", "分类", "目标文件", "说明"]
+
+# 文件变更类型：客户端与服务端统一用「新增 / 修改 / 删除」明确标注
+CHANGE_ADD = "新增"
+CHANGE_MOD = "修改"
+CHANGE_DEL = "删除"
+CHANGE_COLORS = {CHANGE_ADD: QColor("#2e9e5b"),
+                 CHANGE_MOD: QColor("#1e88e5"),
+                 CHANGE_DEL: QColor("#e53935")}
 
 CONN_UNKNOWN = "未检测"
 CONN_OK = "连接正常"
@@ -225,18 +232,18 @@ class ClientMainWindow(QWidget):
         title_row.addStretch(1)
         right.addLayout(title_row)
 
-        # 状态卡片
+        # 状态卡片（紧凑两行，减少纵向占用）
         card = QFrame()
         card.setObjectName("card")
         grid = QGridLayout(card)
-        grid.setContentsMargins(16, 14, 16, 14)
-        grid.setHorizontalSpacing(24)
-        grid.setVerticalSpacing(10)
+        grid.setContentsMargins(14, 8, 14, 8)
+        grid.setHorizontalSpacing(20)
+        grid.setVerticalSpacing(4)
 
         def _label(obj="muted"):
             lab = QLabel("—")
             lab.setObjectName(obj)
-            lab.setWordWrap(True)
+            lab.setWordWrap(False)
             return lab
 
         grid.addWidget(QLabel("连接状态"), 0, 0)
@@ -251,30 +258,42 @@ class ClientMainWindow(QWidget):
         grid.addWidget(QLabel("最后应用时间"), 1, 2)
         self.lbl_applied_time = _label()
         grid.addWidget(self.lbl_applied_time, 1, 3)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
         right.addWidget(card)
 
-        # 游戏目录
-        dir_box = QGroupBox("本地 Minecraft 客户端根目录（可拖入版本文件夹 / .minecraft / 启动器快捷方式）")
-        dir_row = QHBoxLayout(dir_box)
+        # 游戏目录（单行，不再用分组框标题占用高度）
+        dir_row = QHBoxLayout()
+        dir_row.setSpacing(6)
+        dir_caption = QLabel("游戏目录")
+        dir_caption.setObjectName("muted")
+        dir_caption.setToolTip("本地 Minecraft 客户端根目录（可拖入版本文件夹 / .minecraft / 启动器快捷方式）")
         self.ed_game_dir = QLineEdit()
         self.ed_game_dir.setReadOnly(True)
+        self.ed_game_dir.setPlaceholderText(
+            "尚未选择本地 Minecraft 客户端根目录（可直接把版本文件夹 / .minecraft 拖进来）")
+        self.ed_game_dir.setToolTip(
+            "本地 Minecraft 客户端根目录（可拖入版本文件夹 / .minecraft / 启动器快捷方式）")
         btn_browse = QPushButton("浏览…")
         btn_browse.clicked.connect(self._browse_dir)
         btn_versions = QPushButton("选择已知版本…")
         btn_versions.clicked.connect(self._choose_known_version)
+        dir_row.addWidget(dir_caption)
         dir_row.addWidget(self.ed_game_dir, 1)
         dir_row.addWidget(btn_versions)
         dir_row.addWidget(btn_browse)
-        right.addWidget(dir_box)
+        right.addLayout(dir_row)
 
-        # 自动同步（免待办直连拉取）：服务端规定范围，玩家只控制开关与间隔
-        auto_box = QGroupBox("自动同步（直接对比服务器文件并拉取，不需要服主发布待办）")
-        auto_lay = QVBoxLayout(auto_box)
-        auto_lay.setSpacing(6)
-        auto_row = QHBoxLayout()
-        self.cb_auto_sync = QCheckBox("启用自动同步")
+        # 自动同步：单行紧凑。「立即检测并拉取」始终可点——只跑一次、不改变开关，
+        # 避免用户看到「检测到新文件」却找不到可用的下载按钮。
+        auto_frame = QFrame()
+        auto_frame.setObjectName("card")
+        auto_row = QHBoxLayout(auto_frame)
+        auto_row.setContentsMargins(14, 5, 14, 5)
+        auto_row.setSpacing(8)
+        self.cb_auto_sync = QCheckBox("自动同步")
         self.cb_auto_sync.setToolTip(
-            "开启后按下面的间隔检测服务器文件仓库，与本地游戏目录对比并自动下载新增/变化的文件。\n"
+            "开启后按间隔自动检测服务器文件仓库并下载新增/变化的文件。\n"
             "服务器必须在「自动同步（免待办）」页下发并启用策略；\n"
             "客户端只下载、不删除本地文件，本地多出来的文件只提示。")
         self.sp_auto_interval = QSpinBox()
@@ -282,36 +301,44 @@ class ClientMainWindow(QWidget):
         self.sp_auto_interval.setSuffix(" 分钟")
         self.sp_auto_interval.setToolTip("自动检测服务器文件差异的间隔（5–1440 分钟）")
         self.btn_auto_now = QPushButton("立即检测并拉取")
-        self.btn_auto_now.setToolTip("立即对比服务器与本地文件，并下载差异")
-        auto_row.addWidget(self.cb_auto_sync)
-        auto_row.addSpacing(12)
-        auto_row.addWidget(QLabel("检测间隔"))
-        auto_row.addWidget(self.sp_auto_interval)
-        auto_row.addSpacing(12)
-        auto_row.addWidget(self.btn_auto_now)
-        auto_row.addStretch(1)
-        auto_lay.addLayout(auto_row)
+        self.btn_auto_now.setToolTip(
+            "只执行一次：对比服务器与本地文件并下载差异。\n"
+            "不改变「自动同步」开关；开启开关后才会按间隔自动执行。")
         self.lbl_auto_status = QLabel("")
         self.lbl_auto_status.setObjectName("muted")
-        self.lbl_auto_status.setWordWrap(True)
-        auto_lay.addWidget(self.lbl_auto_status)
-        right.addWidget(auto_box)
+        self.lbl_auto_status.setWordWrap(False)
+        self.lbl_auto_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        auto_row.addWidget(self.cb_auto_sync)
+        auto_row.addSpacing(6)
+        auto_row.addWidget(QLabel("间隔"))
+        auto_row.addWidget(self.sp_auto_interval)
+        auto_row.addWidget(self.btn_auto_now)
+        auto_row.addWidget(self.lbl_auto_status, 1)
+        right.addWidget(auto_frame)
 
-        # 操作按钮
+        # 操作按钮 + 本次变更概览
         op_row = QHBoxLayout()
+        op_row.setSpacing(8)
         self.btn_check = QPushButton("立即检查更新")
         self.btn_check.setObjectName("primary")
-        self.btn_apply = QPushButton("应用更新")
+        self.btn_apply = QPushButton("下载并应用更新")
         self.btn_apply.setEnabled(False)
+        self.btn_apply.setToolTip(
+            "把服务器发布的新增/修改/删除文件下载并应用到本地游戏目录。\n"
+            "没有检测到新更新时此按钮不可用，请先点「立即检查更新」。")
+        self.lbl_change_summary = QLabel("")
+        self.lbl_change_summary.setObjectName("muted")
         self.lbl_status = QLabel("")
         self.lbl_status.setObjectName("muted")
         op_row.addWidget(self.btn_check)
         op_row.addWidget(self.btn_apply)
+        op_row.addSpacing(6)
+        op_row.addWidget(self.lbl_change_summary)
         op_row.addStretch(1)
         op_row.addWidget(self.lbl_status)
         right.addLayout(op_row)
 
-        # 任务表格
+        # 任务表格（首列用颜色明确标注「新增 / 修改 / 删除」）
         self.table = QTableWidget(0, len(COLUMNS))
         self.table.setHorizontalHeaderLabels(COLUMNS)
         self.table.verticalHeader().setVisible(False)
@@ -332,12 +359,12 @@ class ClientMainWindow(QWidget):
         self.right_stack.addWidget(self.empty_page)
         self.right_stack.addWidget(self.detail_page)
         right_col = QVBoxLayout()
-        right_col.setSpacing(12)
+        right_col.setSpacing(8)
         right_col.addWidget(self.right_stack, 1)
 
-        # 软件设置与数据管理
-        opt_box = QGroupBox("软件设置与数据管理")
-        opt_row = QHBoxLayout(opt_box)
+        # 底部全局工具条（扁平一行，避免分组框标题占用纵向空间）
+        opt_row = QHBoxLayout()
+        opt_row.setSpacing(6)
         btn_settings = QPushButton("设置…")
         btn_settings.clicked.connect(self._open_settings)
         btn_logs = QPushButton("日志管理…")
@@ -345,7 +372,7 @@ class ClientMainWindow(QWidget):
         btn_cfg = QPushButton("配置管理…")
         btn_cfg.clicked.connect(self._open_config_manager)
         self.btn_update = QPushButton("检查更新…")
-        self.btn_update.setToolTip(f"当前版本：{APP_VERSION}\n检查 GitHub 上的软件新版本")
+        self.btn_update.setToolTip(f"当前版本：{APP_VERSION}\n检查 GitHub / Gitee 上的软件新版本")
         self.btn_update.clicked.connect(lambda: self._check_update(manual=True))
         btn_shared = QPushButton("共享文件…")
         btn_shared.setToolTip("浏览并下载服务器的 .upload_files 临时共享文件\n（上传方可能设置下载密钥与保存时限）")
@@ -356,7 +383,7 @@ class ClientMainWindow(QWidget):
         opt_row.addStretch(1)
         opt_row.addWidget(btn_shared)
         opt_row.addWidget(self.btn_update)
-        right_col.addWidget(opt_box)
+        right_col.addLayout(opt_row)
 
         body.addLayout(right_col, 3)
         root.addLayout(body, 1)
@@ -453,7 +480,7 @@ class ClientMainWindow(QWidget):
         self.cb_auto_sync.blockSignals(True)
         self.cb_auto_sync.setChecked(self.config.auto_sync_enabled)
         self.cb_auto_sync.blockSignals(False)
-        self.btn_auto_now.setEnabled(self.config.auto_sync_enabled)
+        self.btn_auto_now.setEnabled(True)  # 手动一次检测/拉取始终可用，不受自动开关限制
         self.sp_auto_interval.blockSignals(True)
         self.sp_auto_interval.setValue(self.config.auto_sync_interval_min)
         self.sp_auto_interval.blockSignals(False)
@@ -527,7 +554,16 @@ class ClientMainWindow(QWidget):
         sid = self._current_sid
         profile = self.config.profile_by_id(sid) if sid else None
         if profile is None:
-            return
+            profiles = self.config.profiles()
+            if not profiles:
+                return
+            # 兜底：没有选中项时（例如托盘启动期间完成检查）使用第一台服务器，
+            # 避免详情页有内容、按钮却因为 sid 为空一直不可用。
+            sid = profiles[0].get("server_id", "")
+            self._current_sid = sid
+            profile = self.config.profile_by_id(sid)
+            if profile is None:
+                return
         self.lbl_name.setText(profile.get("name", "未命名"))
         self.lbl_uid.setText(f"唯一编号：{profile.get('server_id', '')}")
         self.lbl_conn.setText(self._status.get(sid, CONN_UNKNOWN))
@@ -549,16 +585,89 @@ class ClientMainWindow(QWidget):
         else:
             self.lbl_latest.setText(profile.get("last_seen_version") or "—")
             self.table.setRowCount(0)
-        self.btn_apply.setEnabled(bool(self._has_new.get(sid)))
+        self._refresh_apply_state(sid)
         self._refresh_auto_status()
+
+    # ---------- 变更类型（新增 / 修改 / 删除） ----------
+    def _local_file_exists(self, rel: str) -> bool:
+        """本地游戏目录里是否已有该文件（用来区分「新增」和「修改」）。"""
+        base = self.ed_game_dir.text() or self.config.local_mc_dir or ""
+        rel = (rel or "").replace("\\", "/").lstrip("/")
+        if not base or not rel:
+            return False
+        try:
+            return os.path.isfile(os.path.join(base, *rel.split("/")))
+        except OSError:
+            return False
+
+    def _change_kind(self, task) -> str:
+        """把待办任务翻译成用户看得懂的变更类型：新增 / 修改 / 删除。"""
+        if task.action == "delete":
+            return CHANGE_DEL
+        return CHANGE_MOD if self._local_file_exists(task.target) else CHANGE_ADD
+
+    def _change_counts(self, manifest, c2c) -> dict:
+        tasks = list(manifest.tasks) if manifest else []
+        tasks += list(c2c.tasks) if c2c else []
+        counts = {CHANGE_ADD: 0, CHANGE_MOD: 0, CHANGE_DEL: 0, "total": len(tasks)}
+        for t in tasks:
+            counts[self._change_kind(t)] += 1
+        return counts
+
+    def _refresh_apply_state(self, sid: str):
+        """同步「下载并应用更新」按钮与本次变更概览。"""
+        has_new = bool(self._has_new.get(sid))
+        self.btn_apply.setEnabled(has_new)
+        # 有更新时用主按钮配色，让下载/更新入口更醒目
+        self.btn_apply.setObjectName("primary" if has_new else "")
+        style = self.btn_apply.style()
+        style.unpolish(self.btn_apply)
+        style.polish(self.btn_apply)
+        counts = self._change_counts(self._manifests.get(sid),
+                                     self._c2c_manifests.get(sid))
+        if has_new and counts["total"]:
+            self.lbl_change_summary.setText(
+                f"本次变更：新增 {counts[CHANGE_ADD]} · "
+                f"修改 {counts[CHANGE_MOD]} · 删除 {counts[CHANGE_DEL]}")
+        else:
+            self.lbl_change_summary.setText("")
+
+    def showEvent(self, event):
+        """窗口从托盘恢复时再对齐一次详情/按钮状态。
+
+        托盘静默启动时窗口是隐藏的，期间完成的自动检查可能只更新了数据；
+        这里在显示时重新刷新，保证「检测到更新」和「下载并应用更新」按钮一致。
+        """
+        super().showEvent(event)
+        if self._current_sid:
+            self._refresh_detail()
 
     def _fill_tasks(self, tasks: list):
         self.table.setRowCount(len(tasks))
         for row, task in enumerate(tasks):
-            self.table.setItem(row, 0, QTableWidgetItem(ACTION_LABELS.get(task.action, task.action)))
+            kind = self._change_kind(task)
+            kind_item = QTableWidgetItem(kind)
+            kind_item.setForeground(QBrush(CHANGE_COLORS.get(kind, QColor("#888888"))))
+            font = kind_item.font()
+            font.setBold(True)
+            kind_item.setFont(font)
+            kind_item.setToolTip("新增：本地还没有这个文件\n"
+                                 "修改：本地已有，将替换为新内容\n"
+                                 "删除：将删除本地这个文件")
+            self.table.setItem(row, 0, kind_item)
             self.table.setItem(row, 1, QTableWidgetItem(CATEGORY_LABELS.get(task.category, task.category)))
             self.table.setItem(row, 2, QTableWidgetItem(task.target))
             desc = task.description or ""
+            if not desc or desc == "来自服务端改动检测":
+                # 说明列直接写清这次是「新增 / 修改 / 删除」，不再只是内部术语
+                if task.action == "download":
+                    desc = "从服务器共享区下载并安装"
+                else:
+                    desc = {
+                        CHANGE_ADD: "服务器新增了这个文件（本地还没有）",
+                        CHANGE_MOD: "服务器内容有更新，将替换本地文件",
+                        CHANGE_DEL: "服务器要求删除本地这个文件",
+                    }.get(kind, desc)
             tags = task.tags
             if tags:
                 desc = f"{desc}  [{'、'.join(tags)}]" if desc else f"[{'、'.join(tags)}]"
@@ -754,6 +863,9 @@ class ClientMainWindow(QWidget):
             else:
                 self._status[sid] = CONN_AUTH if result.get("error", "").startswith("授权:") else CONN_FAIL
                 self._has_new[sid] = False
+        if self._current_sid is None and results:
+            # 托盘启动期间可能还没有选中服务器：用第一台服务器展示检查结果
+            self._current_sid = next(iter(results))
         self._update_list_status()
         self._refresh_detail()
 
@@ -800,6 +912,12 @@ class ClientMainWindow(QWidget):
                             names.append(p.get("name", ""))
                 notify(f"{APP_DISPLAY_NAME} - 发现新更新",
                        "、".join(names) + " 有待应用的更新，请打开客户端查看。", self.tray)
+        if not manual:
+            # 自动检查也把结果显示在窗口里：窗口藏在托盘时打开也能看到，
+            # 并且和「下载并应用更新」按钮状态对应。
+            self.lbl_status.setText(
+                f"发现 {new_count} 台服务器有新更新 ✔" if new_count
+                else "所有服务器均为最新 ✔")
 
     # ---------- 自动同步（免待办直连拉取） ----------
     def _restart_auto_timer(self):
@@ -813,13 +931,13 @@ class ClientMainWindow(QWidget):
 
     def _on_auto_toggle(self, checked: bool):
         self.config.auto_sync_enabled = bool(checked)
-        self.btn_auto_now.setEnabled(bool(checked))
+        self.btn_auto_now.setEnabled(True)  # 手动一次拉取始终可用
         self._restart_auto_timer()
         if not checked:
             self._refresh_auto_status()
             return
-        self.lbl_auto_status.setText(
-            f"自动同步已开启（每 {self.config.auto_sync_interval_min} 分钟检测）。"
+        self._set_auto_status(
+            f"自动同步已开启（每 {self.config.auto_sync_interval_min} 分钟检测），"
             f"正在检测服务器文件差异…")
         # 打开开关后立刻检测一次，让玩家马上看到效果
         QTimer.singleShot(
@@ -831,29 +949,36 @@ class ClientMainWindow(QWidget):
         self._restart_auto_timer()
         self._refresh_auto_status()
 
+    def _set_auto_status(self, text: str, tip: str = ""):
+        """自动同步状态文本：单行显示 + 完整内容放悬浮提示，避免撑高界面。"""
+        self.lbl_auto_status.setText(text)
+        self.lbl_auto_status.setToolTip(tip or text)
+
     def _refresh_auto_status(self):
         if self._auto_sync_running:
             return
         if not self.config.auto_sync_enabled:
-            self.lbl_auto_status.setText(
-                "自动同步已关闭。打开后按间隔检测服务器文件并自动下载差异"
-                "（服务器需先启用自动同步策略）。")
+            self._set_auto_status(
+                "自动同步已关闭；可用「立即检测并拉取」手动同步一次。",
+                "自动同步已关闭（不影响手动同步）。\n"
+                "「立即检测并拉取」只执行一次、不改变开关；\n"
+                "要按间隔自动同步，请勾选「自动同步」（服务器需先启用自动同步策略）。")
             return
         sid = self._current_sid
         profile = self.config.profile_by_id(sid) if sid else None
         interval = self.config.auto_sync_interval_min
         if profile is None:
-            self.lbl_auto_status.setText(
+            self._set_auto_status(
                 f"自动同步已开启（每 {interval} 分钟检测），请先选择服务器。")
             return
         at = profile.get("auto_sync_at") or ""
         files = int(profile.get("auto_sync_files") or 0)
         if at:
-            self.lbl_auto_status.setText(
+            self._set_auto_status(
                 f"自动同步已开启（每 {interval} 分钟检测）。"
                 f"上次同步：{at}，{files} 个文件。")
         else:
-            self.lbl_auto_status.setText(
+            self._set_auto_status(
                 f"自动同步已开启（每 {interval} 分钟检测）。尚未执行过自动同步。")
 
     def _auto_sync(self, manual: bool = False):
@@ -882,7 +1007,7 @@ class ClientMainWindow(QWidget):
         self._auto_sync_running = True
         self.btn_auto_now.setEnabled(False)
         if manual:
-            self.lbl_auto_status.setText("正在检测服务器与本地文件差异…")
+            self._set_auto_status("正在检测服务器与本地文件差异…")
         thread = AutoSyncThread(self.config, profile, apply=True)
         thread.progress.connect(self._on_auto_sync_progress)
         thread.done.connect(
@@ -895,7 +1020,7 @@ class ClientMainWindow(QWidget):
 
     def _on_auto_sync_progress(self, cur: int, total: int, msg: str):
         if msg:
-            self.lbl_auto_status.setText(msg)
+            self._set_auto_status(msg)
 
     def _on_auto_sync_done(self, ok: bool, result, err: str,
                            profile, manual: bool):
@@ -907,12 +1032,12 @@ class ClientMainWindow(QWidget):
             except ValueError:
                 pass
         self._auto_sync_running = False
-        self.btn_auto_now.setEnabled(self.config.auto_sync_enabled)
+        self.btn_auto_now.setEnabled(True)  # 手动一次拉取始终可用
         name = profile.get("name", "")
         sid = profile.get("server_id", "")
         if not ok:
             log.error("自动同步失败: %s（%s）", name, err)
-            self.lbl_auto_status.setText(f"自动同步失败 ✘：{err}")
+            self._set_auto_status(f"自动同步失败 ✘：{err}")
             if manual:
                 if str(err).startswith("授权:"):
                     winutil.error(self, "授权未通过", str(err)[3:])
@@ -936,7 +1061,7 @@ class ClientMainWindow(QWidget):
                 "policy_empty":
                     "服务端策略的白名单为空，未允许任何目录。",
             }.get(skipped, "")
-            self.lbl_auto_status.setText(label + ("。" + hint if hint else ""))
+            self._set_auto_status(label + ("。" + hint if hint else ""))
             if manual:
                 winutil.info(self, "暂未同步",
                              label + (f"\n\n{hint}" if hint else ""))
@@ -952,14 +1077,14 @@ class ClientMainWindow(QWidget):
         self.config.mark_auto_sync(sid, now, len(installed),
                                    "ok" if not errors else "partial")
         if not downloads:
-            self.lbl_auto_status.setText(
+            self._set_auto_status(
                 f"自动同步：已是最新（对比 {remote_files} 个文件，{now}）。")
         elif errors:
-            self.lbl_auto_status.setText(
+            self._set_auto_status(
                 f"自动同步：下载 {len(installed)}/{len(downloads)} 个文件，"
                 f"失败 {len(errors)} 个（{now}）。")
         else:
-            self.lbl_auto_status.setText(
+            self._set_auto_status(
                 f"自动同步：已下载 {len(installed)} 个文件"
                 f"（{_fmt_size(downloaded_bytes)}，{now}）。")
         if result.get("warnings"):
@@ -1008,18 +1133,18 @@ class ClientMainWindow(QWidget):
             return
         lines = []
         if manifest:
-            installs = [t for t in manifest.tasks if t.action == "install"]
-            downloads = [t for t in manifest.tasks if t.action == "download"]
-            deletes = [t for t in manifest.tasks if t.action == "delete"]
-            if installs:
-                lines.append("【S2C 将下载并安装/替换】")
-                lines += [f"  · {t.target}{_task_tags(t)}" for t in installs]
-            if downloads:
-                lines.append("【S2C 将从共享区下载安装】")
-                lines += [f"  · {t.target}{_task_tags(t)}" for t in downloads]
-            if deletes:
-                lines.append("【S2C 将删除】")
-                lines += [f"  · {t.target}{_task_tags(t)}" for t in deletes]
+            groups = {CHANGE_ADD: [], CHANGE_MOD: [], CHANGE_DEL: []}
+            for t in manifest.tasks:
+                groups[self._change_kind(t)].append(t)
+            if groups[CHANGE_ADD]:
+                lines.append("【S2C 将新增这些文件（下载安装）】")
+                lines += [f"  · {t.target}{_task_tags(t)}" for t in groups[CHANGE_ADD]]
+            if groups[CHANGE_MOD]:
+                lines.append("【S2C 将修改（替换）这些文件】")
+                lines += [f"  · {t.target}{_task_tags(t)}" for t in groups[CHANGE_MOD]]
+            if groups[CHANGE_DEL]:
+                lines.append("【S2C 将删除这些文件】")
+                lines += [f"  · {t.target}{_task_tags(t)}" for t in groups[CHANGE_DEL]]
             if manifest.note:
                 lines.append(f"【发布说明】{manifest.note}")
             settings_text = manifest.settings_summary()
@@ -1027,18 +1152,18 @@ class ClientMainWindow(QWidget):
                 lines.append("【客户端软件设置（随更新下发）】")
                 lines += [f"  · {s.strip()}" for s in settings_text.split("、")]
         if c2c:
-            c2c_installs = [t for t in c2c.tasks if t.action == "install"]
-            c2c_downloads = [t for t in c2c.tasks if t.action == "download"]
-            c2c_deletes = [t for t in c2c.tasks if t.action == "delete"]
-            if c2c_installs:
-                lines.append("【C2C 将下载并安装/替换（本地对本地发布）】")
-                lines += [f"  · {t.target}{_task_tags(t)}" for t in c2c_installs]
-            if c2c_downloads:
-                lines.append("【C2C 将从共享区下载安装】")
-                lines += [f"  · {t.target}{_task_tags(t)}" for t in c2c_downloads]
-            if c2c_deletes:
-                lines.append("【C2C 将删除】")
-                lines += [f"  · {t.target}{_task_tags(t)}" for t in c2c_deletes]
+            groups = {CHANGE_ADD: [], CHANGE_MOD: [], CHANGE_DEL: []}
+            for t in c2c.tasks:
+                groups[self._change_kind(t)].append(t)
+            if groups[CHANGE_ADD]:
+                lines.append("【C2C 将新增这些文件（本地对本地发布）】")
+                lines += [f"  · {t.target}{_task_tags(t)}" for t in groups[CHANGE_ADD]]
+            if groups[CHANGE_MOD]:
+                lines.append("【C2C 将修改（替换）这些文件（本地对本地发布）】")
+                lines += [f"  · {t.target}{_task_tags(t)}" for t in groups[CHANGE_MOD]]
+            if groups[CHANGE_DEL]:
+                lines.append("【C2C 将删除这些文件】")
+                lines += [f"  · {t.target}{_task_tags(t)}" for t in groups[CHANGE_DEL]]
             if c2c.note:
                 lines.append(f"【C2C 发布说明】{c2c.note}")
         if not lines:
@@ -1049,8 +1174,8 @@ class ClientMainWindow(QWidget):
         if c2c:
             head += f"\nC2C 版本 {c2c.version}（{c2c.formatted_time()}）"
         if not winutil.confirm_list(
-                self, "确认应用更新", head + "\n是否继续？",
-                lines, ok_label="应用更新", cancel_label="取消"):
+                self, "确认下载并应用更新", head + "\n是否继续？",
+                lines, ok_label="下载并应用", cancel_label="取消"):
             return
 
         # 可选任务：弹窗让用户勾选（默认全选，取消勾选 = 跳过）
@@ -1069,6 +1194,9 @@ class ClientMainWindow(QWidget):
                      auto: bool = False):
         """启动应用线程；auto=True 表示静默自动应用（不弹进度/结果对话框）。"""
         self._apply_busy = True
+        if not auto:
+            # 应用期间禁止重复点击，完成后由 _refresh_detail 恢复按钮状态
+            self.btn_apply.setEnabled(False)
         total = len(manifest.tasks) if manifest else 0
         total += len(c2c.tasks) if c2c else 0
         progress = None
@@ -1138,6 +1266,9 @@ class ClientMainWindow(QWidget):
                            self.tray)
             else:
                 winutil.error(self, "应用失败", f"应用更新过程中发生错误：\n{err}")
+            # 失败时把「下载并应用更新」按钮恢复可用，方便重试
+            if self._current_sid:
+                self._refresh_detail()
             return
         sid = profile.get("server_id")
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

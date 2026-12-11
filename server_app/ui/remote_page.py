@@ -79,9 +79,23 @@ from .remote_tree import RemoteTreeWidget, SelectTreeWidget, fmt_size
 
 log = get_logger("server.remote_page")
 
-STATUS_LABELS = {"new": "新增", "update": "更新", "server": "仅服务器",
-                 "obsolete": "旧版残留", "junk": "临时/备份",
-                 "same": "已一致", "rename": "改名"}
+# 变更状态文案：统一用「新增 / 修改 / 删除」表达，让用户一眼看出这次增删改了哪些文件。
+# 与「发布待办（S2C）」页及客户端的标注保持一致。
+STATUS_LABELS = {"new": "新增（上传）", "update": "修改（覆盖上传）",
+                 "server": "服务端独有（可删除）",
+                 "obsolete": "删除（旧版残留）", "junk": "删除（临时/备份）",
+                 "same": "已一致", "rename": "改名（上传）"}
+STATUS_COLORS = {"new": "#2e9e5b", "update": "#e08c3a", "rename": "#1e88e5",
+                 "server": "#888888", "obsolete": "#e53935", "junk": "#e53935"}
+STATUS_TIPS = {
+    "new": "本地有、服务器没有：上传后服务器新增该文件",
+    "update": "两边都有但内容不同：上传后覆盖服务器上的旧内容",
+    "rename": "内容相同、路径变了：按改名上传（并删除旧路径）",
+    "server": "只有服务器上有：默认不处理，可勾选删除",
+    "obsolete": "同一模组的旧版本：勾选后从服务器删除",
+    "junk": "临时/备份文件：勾选后清理",
+    "same": "两边内容一致，无需处理",
+}
 
 # 「最新版本」列的状态配色：有新版本最需要引起注意，未查到保持灰色不喧宾夺主
 _VERSION_COLORS = {
@@ -1233,9 +1247,10 @@ class RemoteFilePage(QWidget):
             mtime_text = (datetime.fromtimestamp(r["mtime"]).strftime("%Y-%m-%d %H:%M")
                           if r.get("mtime") else "—")
             env_text, env_tip = self._env_cell(r["rel"])
+            status_text = STATUS_LABELS.get(r["status"], r["status"])
             node = QTreeWidgetItem([
                 fname,
-                STATUS_LABELS.get(r["status"], r["status"]),
+                status_text,
                 TARGET_LABELS.get(r["target"], r["target"]),
                 fmt_size(size) if size else "—",
                 ftype,
@@ -1244,6 +1259,16 @@ class RemoteFilePage(QWidget):
                 "",
                 "",
             ])
+            # 「状态」列用颜色加粗标注变更类型（新增/修改/删除），一眼可辨
+            status_color = STATUS_COLORS.get(r["status"])
+            if status_color:
+                node.setForeground(1, QBrush(QColor(status_color)))
+                status_font = node.font(1)
+                status_font.setBold(True)
+                node.setFont(1, status_font)
+            status_tip = STATUS_TIPS.get(r["status"])
+            if status_tip:
+                node.setToolTip(1, status_tip)
             node.setData(0, Qt.UserRole, {
                 "rel": r["rel"], "kind": "file", "status": r["status"],
                 "target": r.get("target", "both"), "old_rel": r.get("old_rel", ""),
@@ -1285,13 +1310,13 @@ class RemoteFilePage(QWidget):
         tip = ("，服务端独有已隐藏" if server_n and not show_server else
                f"，服务端独有 {server_n}（可勾选删除）" if show_server else "")
         self.lbl_summary.setText(
-            f"共 {len(self._rows)} 项：新增 {new_n}、更新 {upd_n}"
-            f"{f'、旧版残留 {obs_n}（默认勾选删除）' if obs_n else ''}"
-            f"{f'、临时/备份 {junk_n}（默认勾选清理）' if junk_n else ''}"
+            f"共 {len(self._rows)} 项：新增上传 {new_n}、修改覆盖 {upd_n}"
+            f"{f'、删除 {obs_n}（旧版残留，默认勾选）' if obs_n else ''}"
+            f"{f'、删除 {junk_n}（临时/备份，默认勾选）' if junk_n else ''}"
             f"、待发送 {checked_n}{tip}"
             f"　｜　{self._scope_text()}"
             "（目标：双端=服务端+客户端；客户端=只进 "
-            f"{self.config.files_dir} 下的客户端目录。鼠标悬停「目标」列可看判定依据）")
+            f"{self.config.files_dir} 下的客户端目录。鼠标悬停「状态」「目标」列可看判定依据）")
 
     def _update_tree_targets(self):
         """标注后仅刷新目标列与文件夹目标，不重建树（保持展开/滚动状态）。"""

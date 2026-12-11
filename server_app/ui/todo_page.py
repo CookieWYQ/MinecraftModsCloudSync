@@ -60,12 +60,14 @@ from .remote_tree import SelectTreeWidget
 
 log = get_logger("server.todo_page")
 
-# 服务端改动状态：new=新增（绿）、update=替换、rename=改名（蓝）、deleted=服务端已移除、obsolete=旧版残留（后两者均为删除，红）
-CHANGE_LABELS = {"new": "新增", "update": "替换", "rename": "改名",
-                 "deleted": "删除", "obsolete": "删除"}
-CHANGE_COLORS = {"new": "#4caf50", "update": "#ff9800",
-                 "rename": "#2196f3",
-                 "deleted": "#ef5350", "obsolete": "#ef5350"}
+# 服务端改动状态：new=新增（绿）、update=修改/替换（橙）、rename=改名（蓝）、
+# deleted=删除（红）、obsolete=删除/旧版残留（红）。
+# 文案与服务端另一页、客户端保持一致，统一用「新增 / 修改 / 删除」表达。
+CHANGE_LABELS = {"new": "新增", "update": "修改（替换）", "rename": "改名（替换）",
+                 "deleted": "删除", "obsolete": "删除（旧版残留）"}
+CHANGE_COLORS = {"new": "#2e9e5b", "update": "#e08c3a",
+                 "rename": "#1e88e5",
+                 "deleted": "#e53935", "obsolete": "#e53935"}
 _STATUS_ORDER = {"new": 0, "update": 1, "rename": 2, "deleted": 3, "obsolete": 4}
 
 
@@ -263,7 +265,7 @@ class TodoPage(QWidget):
 
         self.changes_tree = SelectTreeWidget()
         self.changes_tree.setColumnCount(3)
-        self.changes_tree.setHeaderLabels(["文件 / 文件夹", "状态", "说明"])
+        self.changes_tree.setHeaderLabels(["文件 / 文件夹", "变更", "说明"])
         self.changes_tree.setRootIsDecorated(True)  # 保留展开三角标注
         self.changes_tree.setMinimumHeight(300)
         ch = self.changes_tree.header()
@@ -652,8 +654,8 @@ class TodoPage(QWidget):
                 f"　基线时间：{base_at}" + skip_note + scan_note)
         else:
             self.lbl_status.setText(
-                f"将下发给客户端：新增 {new_n}、替换 {upd_n}"
-                f"{f'、改名 {rnm_n}' if rnm_n else ''}、删除 {del_n}，共 {len(rows)} 项 ✔"
+                f"将下发给客户端：新增 {new_n}、修改（替换）{upd_n}"
+                f"{f'、改名（替换）{rnm_n}' if rnm_n else ''}、删除 {del_n}，共 {len(rows)} 项 ✔"
                 f"　基线时间：{base_at}"
                 "（全部默认发布，右键可禁用）" + skip_note + scan_note)
         log.info("服务端改动检测完成: new=%d update=%d rename=%d delete=%d",

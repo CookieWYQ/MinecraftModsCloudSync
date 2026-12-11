@@ -336,15 +336,17 @@ def check_page_worker_flow(host, port):
     cfg.auto_update_check = False  # 避免测试期间发起软件本体更新检查
     win = ClientMainWindow(cfg)
     assert not win.cb_auto_sync.isChecked()
-    assert not win.btn_auto_now.isEnabled()
+    # v1.3.3：手动「立即检测并拉取」与自动开关解耦，关闭自动同步时也可手点一次
+    assert win.btn_auto_now.isEnabled(), "自动同步关闭时手动拉取按钮也应可用"
     cfg.auto_sync_enabled = True
     win._restart_auto_timer()
     assert win.timer_auto.isActive(), "启用后自动同步定时器应启动"
+    assert win.btn_auto_now.isEnabled()
     win.timer_auto.stop()
     win.tray.hide()
     win.deleteLater()
     APP.processEvents()
-    print("客户端主界面：自动同步开关/间隔/定时器状态正确")
+    print("客户端主界面：自动同步开关/间隔/定时器状态正确（手动拉取始终可用）")
 
 
 def check_client_engine(host, port):
