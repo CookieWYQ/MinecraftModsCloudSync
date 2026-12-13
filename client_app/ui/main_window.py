@@ -70,7 +70,7 @@ from app_common.updater import (
     update_dir,
 )
 from app_common.version_dialog import VersionPickerDialog
-from app_common.worker import Worker
+from app_common.worker import Worker, fmt_progress
 from .shared_download import SharedDownloadDialog
 
 from ..engine import (
@@ -82,6 +82,8 @@ from ..engine import (
     is_manifest_new,
     is_silent_batch,
 )
+from ..engine import local_state as engine_local_state
+from ..mod_mirror import mirror_server_mods
 
 log = get_logger("client.main_window")
 
@@ -91,9 +93,11 @@ COLUMNS = ["变更", "分类", "目标文件", "说明"]
 CHANGE_ADD = "新增"
 CHANGE_MOD = "修改"
 CHANGE_DEL = "删除"
+CHANGE_UNKNOWN = "待确认"
 CHANGE_COLORS = {CHANGE_ADD: QColor("#2e9e5b"),
                  CHANGE_MOD: QColor("#1e88e5"),
-                 CHANGE_DEL: QColor("#e53935")}
+                 CHANGE_DEL: QColor("#e53935"),
+                 CHANGE_UNKNOWN: QColor("#8a8a8a")}
 
 CONN_UNKNOWN = "未检测"
 CONN_OK = "连接正常"
@@ -326,12 +330,19 @@ class ClientMainWindow(QWidget):
         self.btn_apply.setToolTip(
             "把服务器发布的新增/修改/删除文件下载并应用到本地游戏目录。\n"
             "没有检测到新更新时此按钮不可用，请先点「立即检查更新」。")
+        self.btn_sync_mods = QPushButton("对齐服务端模组")
+        self.btn_sync_mods.setToolTip(
+            "以服务端 mods 目录为准对齐本地游戏模组：补齐缺少/版本不同的模组，\n"
+            "把本地同名模组的旧版本移到 mods_backup_mc_sync 备份（不删除文件），\n"
+            "客户端独有的模组（小地图、光影、优化等）保持不动。\n"
+            "更新后仍提示「缺少网络通道」或模组对不上时使用。")
         self.lbl_change_summary = QLabel("")
         self.lbl_change_summary.setObjectName("muted")
         self.lbl_status = QLabel("")
         self.lbl_status.setObjectName("muted")
         op_row.addWidget(self.btn_check)
         op_row.addWidget(self.btn_apply)
+        op_row.addWidget(self.btn_sync_mods)
         op_row.addSpacing(6)
         op_row.addWidget(self.lbl_change_summary)
         op_row.addStretch(1)
@@ -390,6 +401,7 @@ class ClientMainWindow(QWidget):
 
         self.btn_check.clicked.connect(lambda: self._check(manual=True))
         self.btn_apply.clicked.connect(self._apply)
+        self.btn_sync_mods.clicked.connect(self._sync_server_mods)
 
         # 自动同步（免待办）：开关 / 间隔 / 立即检测
         self.cb_auto_sync.toggled.connect(self._on_auto_toggle)
@@ -581,17 +593,28 @@ class ClientMainWindow(QWidget):
             tasks += list(c2c.tasks)
         if versions:
             self.lbl_latest.setText("\n".join(versions))
-            self._fill_tasks(tasks)
+            if self._has_new.get(sid):
+                self._fill_tasks(tasks)
+            else:
+                # 已是最新时不要再铺任务行：旧清单里的任务并不代表还要下载什么，
+                # 铺出来会让用户误以为「还有新的更新」。
+                self.table.setRowCount(0)
+                self._last_counts = {}
         else:
             self.lbl_latest.setText(profile.get("last_seen_version") or "—")
             self.table.setRowCount(0)
+            self._last_counts = {}
         self._refresh_apply_state(sid)
         self._refresh_auto_status()
 
-    # ---------- 变更类型（新增 / 修改 / 删除） ----------
+    # ---------- 变更类型（新增 / 修改 / 删除 / 待确认） ----------
+    def _game_dir(self) -> str:
+        """当前游戏目录（优先界面里选的，其次配置）。"""
+        return self.ed_game_dir.text() or self.config.local_mc_dir or ""
+
     def _local_file_exists(self, rel: str) -> bool:
-        """本地游戏目录里是否已有该文件（用来区分「新增」和「修改」）。"""
-        base = self.ed_game_dir.text() or self.config.local_mc_dir or ""
+        """本地游戏目录里是否已有该文件（旧清单没有哈希时用来区分新增/修改）。"""
+        base = self._game_dir()
         rel = (rel or "").replace("\\", "/").lstrip("/")
         if not base or not rel:
             return False
@@ -600,19 +623,54 @@ class ClientMainWindow(QWidget):
         except OSError:
             return False
 
-    def _change_kind(self, task) -> str:
-        """把待办任务翻译成用户看得懂的变更类型：新增 / 修改 / 删除。"""
-        if task.action == "delete":
-            return CHANGE_DEL
-        return CHANGE_MOD if self._local_file_exists(task.target) else CHANGE_ADD
+    def _task_change_kind(self, task) -> str:
+        """把待办任务翻译成用户看得懂的变更类型。
 
-    def _change_counts(self, manifest, c2c) -> dict:
-        tasks = list(manifest.tasks) if manifest else []
-        tasks += list(c2c.tasks) if c2c else []
-        counts = {CHANGE_ADD: 0, CHANGE_MOD: 0, CHANGE_DEL: 0, "total": len(tasks)}
-        for t in tasks:
-            counts[self._change_kind(t)] += 1
-        return counts
+        清单带 md5 时按「内容」判断：本地已经一致的任务返回空串（不显示），
+        这样已同步完的服务器不会再把几十项旧任务误报成「新增/修改」。
+        旧版服务端发布的清单没有哈希，只能标「待确认」，不冒充新增/修改。
+        """
+        if task.action == "delete":
+            return CHANGE_DEL if self._local_file_exists(task.target) else ""
+        state = engine_local_state(task, self._game_dir())
+        if state == "same":
+            return ""
+        if state == "missing":
+            return CHANGE_ADD
+        if state == "different":
+            return CHANGE_MOD
+        return CHANGE_UNKNOWN
+
+    def _collect_changes(self, tasks: list) -> tuple[list, int, int]:
+        """返回（真正需要下载/删除的行, 已一致而隐藏的数量, 无法校验的数量）。"""
+        rows: list[tuple[str, object]] = []
+        same = 0
+        unknown = 0
+        for task in tasks:
+            kind = self._task_change_kind(task)
+            if not kind:
+                if task.action != "delete":
+                    same += 1
+                continue
+            if kind == CHANGE_UNKNOWN:
+                unknown += 1
+                continue
+            rows.append((kind, task))
+        return rows, same, unknown
+
+    def _group_tasks(self, tasks: list) -> tuple[dict, list]:
+        """按变更类型分组（供应用确认弹窗使用），无法校验的旧任务单列。"""
+        groups = {CHANGE_ADD: [], CHANGE_MOD: [], CHANGE_DEL: []}
+        unknown: list = []
+        for task in tasks:
+            kind = self._task_change_kind(task)
+            if not kind:
+                continue
+            if kind == CHANGE_UNKNOWN:
+                unknown.append(task)
+            else:
+                groups[kind].append(task)
+        return groups, unknown
 
     def _refresh_apply_state(self, sid: str):
         """同步「下载并应用更新」按钮与本次变更概览。"""
@@ -623,14 +681,25 @@ class ClientMainWindow(QWidget):
         style = self.btn_apply.style()
         style.unpolish(self.btn_apply)
         style.polish(self.btn_apply)
-        counts = self._change_counts(self._manifests.get(sid),
-                                     self._c2c_manifests.get(sid))
-        if has_new and counts["total"]:
-            self.lbl_change_summary.setText(
-                f"本次变更：新增 {counts[CHANGE_ADD]} · "
-                f"修改 {counts[CHANGE_MOD]} · 删除 {counts[CHANGE_DEL]}")
+        counts = getattr(self, "_last_counts", {}) or {}
+        add = counts.get("add", 0)
+        mod = counts.get("mod", 0)
+        delete = counts.get("delete", 0)
+        same = counts.get("same", 0)
+        unknown = counts.get("unknown", 0)
+        if add or mod or delete:
+            text = f"本次变更：新增 {add} · 修改 {mod} · 删除 {delete}"
+            if same:
+                text += f"（另有 {same} 项本地已一致，无需下载）"
+        elif unknown:
+            text = (f"该服务器清单由旧版服务端发布，{unknown} 项缺少文件哈希，"
+                    f"无法确认本地是否已一致；建议服主用新版服务端重新发布。")
+        elif has_new and same:
+            text = f"本地文件均已是服务器上的内容（{same} 项已一致），无需下载。"
         else:
-            self.lbl_change_summary.setText("")
+            text = ""
+        self.lbl_change_summary.setText(text)
+        self.lbl_change_summary.setVisible(bool(text))
 
     def showEvent(self, event):
         """窗口从托盘恢复时再对齐一次详情/按钮状态。
@@ -643,9 +712,21 @@ class ClientMainWindow(QWidget):
             self._refresh_detail()
 
     def _fill_tasks(self, tasks: list):
-        self.table.setRowCount(len(tasks))
-        for row, task in enumerate(tasks):
-            kind = self._change_kind(task)
+        """只把「真正需要下载/删除」的任务铺进表格；已一致的项不再显示。
+
+        旧清单（没有哈希）无法判断内容是否一致，单独统计成「待确认」，
+        不再显示成几十行假的「新增/修改」，避免误导成「还有新更新」。
+        """
+        rows, same, unknown = self._collect_changes(tasks)
+        self._last_counts = {
+            "add": sum(1 for k, _ in rows if k == CHANGE_ADD),
+            "mod": sum(1 for k, _ in rows if k == CHANGE_MOD),
+            "delete": sum(1 for k, _ in rows if k == CHANGE_DEL),
+            "same": same,
+            "unknown": unknown,
+        }
+        self.table.setRowCount(len(rows))
+        for row, (kind, task) in enumerate(rows):
             kind_item = QTableWidgetItem(kind)
             kind_item.setForeground(QBrush(CHANGE_COLORS.get(kind, QColor("#888888"))))
             font = kind_item.font()
@@ -1121,6 +1202,78 @@ class ClientMainWindow(QWidget):
         log.info("自动同步完成: %s - 下载 %d/%d 个文件（%d 个失败）",
                  name, len(installed), len(downloads), len(errors))
 
+    # ---------- 对齐服务端模组（服务端 mods 为准） ----------
+    def _sync_server_mods(self):
+        """以服务端运行目录的 mods 为准，补齐/更新本地模组并备份旧版本。"""
+        if self._auto_sync_running:
+            winutil.warn(self, "请稍候",
+                         "正在自动同步服务器文件，完成后再对齐服务端模组。")
+            return
+        sid = self._current_sid
+        profile = self.config.profile_by_id(sid) if sid else None
+        if profile is None:
+            winutil.warn(self, "提示", "请先在左侧选择并导入一台服务器。")
+            return
+        name = profile.get("name") or sid
+        if not winutil.confirm(
+                self, "对齐服务端模组",
+                f"将以服务器「{name}」当前 mods 目录为准，对齐本地游戏模组：\n\n"
+                "· 服务端有、本地缺少或大小不同 → 从服务端目录下载；\n"
+                "· 本地同一个模组的其它版本 → 移到游戏目录下的 "
+                "mods_backup_mc_sync 备份；\n"
+                "· 客户端独有的模组（小地图、光影、优化等）→ 原样保留。\n\n"
+                "不会删除文件，也不会修改服务端。继续？"):
+            return
+        self.btn_sync_mods.setEnabled(False)
+        self.lbl_status.setText("正在对齐服务端模组…")
+        worker = Worker(self._sync_server_mods_worker, profile)
+        worker.progress.connect(
+            lambda cur, total, msg: self.lbl_status.setText(
+                fmt_progress(cur, total, msg, "对齐模组")))
+        worker.done.connect(self._on_sync_server_mods_done)
+        self._worker = worker
+        worker.start()
+
+    def _sync_server_mods_worker(self, profile, progress_cb=None):
+        return mirror_server_mods(self.config, profile, progress_cb=progress_cb)
+
+    def _on_sync_server_mods_done(self, ok: bool, result):
+        self.btn_sync_mods.setEnabled(True)
+        if not ok:
+            self.lbl_status.setText("对齐服务端模组失败 ✘")
+            winutil.error(self, "对齐失败", f"对齐服务端模组时发生错误：\n{result}")
+            return
+        downloaded = list(result.get("downloaded") or [])
+        backed = list(result.get("backed_up") or [])
+        errors = list(result.get("errors") or [])
+        server_count = int(result.get("server_count") or 0)
+        keep = int(result.get("keep") or 0)
+        if not downloaded and not backed and not errors:
+            self.lbl_status.setText(f"对齐完成：本地模组已与服务端一致（{server_count} 个）。")
+            winutil.info(
+                self, "无需对齐",
+                f"本地模组已与服务端一致：\n服务端 {server_count} 个模组，"
+                f"客户端独有 {keep} 个保留。")
+            return
+        lines = [
+            f"服务端模组：{server_count} 个",
+            f"本次下载/更新：{len(downloaded)} 个",
+            f"旧版本移到备份：{len(backed)} 个",
+            f"客户端独有（保留）：{keep} 个",
+        ]
+        if backed:
+            lines.append(f"备份目录：{result.get('backup_dir', '')}")
+        if errors:
+            lines.append(f"失败：{len(errors)} 个")
+            lines.extend(errors[:20])
+            if len(errors) > 20:
+                lines.append(f"……另有 {len(errors) - 20} 个失败，详见日志")
+        self.lbl_status.setText(
+            f"对齐完成：下载 {len(downloaded)} 个，备份旧版本 {len(backed)} 个。")
+        winutil.info_list(self, "对齐服务端模组完成", lines)
+        log.info("对齐服务端模组完成: 下载 %d 个，备份 %d 个，失败 %d 个",
+                 len(downloaded), len(backed), len(errors))
+
     # ---------- 应用更新 ----------
     def _apply(self):
         if self._auto_sync_running:
@@ -1137,9 +1290,7 @@ class ClientMainWindow(QWidget):
             return
         lines = []
         if manifest:
-            groups = {CHANGE_ADD: [], CHANGE_MOD: [], CHANGE_DEL: []}
-            for t in manifest.tasks:
-                groups[self._change_kind(t)].append(t)
+            groups, unknown = self._group_tasks(manifest.tasks)
             if groups[CHANGE_ADD]:
                 lines.append("【S2C 将新增这些文件（下载安装）】")
                 lines += [f"  · {t.target}{_task_tags(t)}" for t in groups[CHANGE_ADD]]
@@ -1149,6 +1300,9 @@ class ClientMainWindow(QWidget):
             if groups[CHANGE_DEL]:
                 lines.append("【S2C 将删除这些文件】")
                 lines += [f"  · {t.target}{_task_tags(t)}" for t in groups[CHANGE_DEL]]
+            if unknown:
+                lines.append("【S2C 旧清单任务（缺少哈希，应用时逐项核对）】")
+                lines += [f"  · {t.target}{_task_tags(t)}" for t in unknown]
             if manifest.note:
                 lines.append(f"【发布说明】{manifest.note}")
             settings_text = manifest.settings_summary()
@@ -1156,9 +1310,7 @@ class ClientMainWindow(QWidget):
                 lines.append("【客户端软件设置（随更新下发）】")
                 lines += [f"  · {s.strip()}" for s in settings_text.split("、")]
         if c2c:
-            groups = {CHANGE_ADD: [], CHANGE_MOD: [], CHANGE_DEL: []}
-            for t in c2c.tasks:
-                groups[self._change_kind(t)].append(t)
+            groups, unknown = self._group_tasks(c2c.tasks)
             if groups[CHANGE_ADD]:
                 lines.append("【C2C 将新增这些文件（本地对本地发布）】")
                 lines += [f"  · {t.target}{_task_tags(t)}" for t in groups[CHANGE_ADD]]

@@ -33,6 +33,11 @@ class TaskItem:
     description: str = ""             # 说明
     optional: bool = False            # 可选任务：客户端应用时可勾选跳过
     silent: bool = False              # 静默任务：客户端后台应用，不弹窗打扰
+    # 文件内容指纹（md5）与大小：服务端发布时写入，客户端据此判断本地文件
+    # 是否已经一致（一致就跳过下载，界面也不再把它算成「新增/修改」）。
+    # 旧版服务端发布的清单没有这两个字段，客户端按「无法校验」处理。
+    hash: str = ""
+    size: int = 0
     local_file: str = ""              # 仅界面使用：本地源文件路径，不入库
 
     @classmethod
@@ -47,6 +52,8 @@ class TaskItem:
             description=d.get("description", ""),
             optional=bool(d.get("optional", False)),
             silent=bool(d.get("silent", False)),
+            hash=(d.get("hash") or "") or "",
+            size=int(d.get("size") or 0),
         )
 
     def to_dict(self) -> dict:

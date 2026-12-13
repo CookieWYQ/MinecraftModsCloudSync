@@ -21,6 +21,7 @@ from app_common.constants import (
     DEFAULT_REMOTE_FILES_DIR,
     DEFAULT_REMOTE_TODO_DIR,
 )
+from app_common.file_hash import hash_file_cached
 from app_common.license import AuthError, verify
 from app_common.logger import get_logger
 from app_common.profile import client_identity, parse_profile_content
@@ -29,6 +30,29 @@ from app_common.tasks import TodoManifest, manifest_signature, safe_target
 from app_common.upload_files import upload_files_dir
 
 log = get_logger("client.engine")
+
+
+def local_state(task, game_dir: str) -> str:
+    """判断任务目标在本地游戏目录的状态：missing / same / different / unknown。
+
+    - ``same``：本地文件已存在且 md5 与清单一致 → 无需下载；
+    - ``missing``：本地没有该文件；
+    - ``different``：本地有同名文件但内容不同，需要替换；
+    - ``unknown``：旧版清单没带哈希（或读文件失败），无法判断。
+    """
+    target = safe_target(task.target)
+    if not target or not game_dir:
+        return "unknown"
+    path = os.path.join(game_dir, *target.split("/"))
+    if not os.path.isfile(path):
+        return "missing"
+    expected = (getattr(task, "hash", "") or "").lower()
+    if not expected:
+        return "unknown"
+    try:
+        return "same" if hash_file_cached(path).lower() == expected else "different"
+    except OSError:
+        return "unknown"
 
 
 def default_minecraft_dir() -> str:
@@ -286,6 +310,17 @@ def apply_update(config: ClientConfig, profile: dict, manifest: TodoManifest,
                             else:
                                 summary["skipped"].append(f"{target}（不存在）")
                         elif task.action == "install":
+                            # 清单带哈希时先比对本地：内容已一致就跳过下载
+                            # （服务端清单里可能有几百项，其中绝大多数本地早就有）。
+                            if (getattr(task, "hash", "") or "") and \
+                                    local_state(task, game_dir) == "same":
+                                summary["skipped"].append(
+                                    f"{target}（本地已一致，跳过下载）")
+                                log.info("跳过已一致文件: %s", target)
+                                count[0] += 1
+                                if progress_cb:
+                                    progress_cb(count[0], total, task.summary())
+                                continue
                             remote = TodoManifest.task_source_remote(
                                 task, source_root)
                             if not sftp.exists(remote):

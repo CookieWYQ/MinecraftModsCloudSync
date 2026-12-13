@@ -51,10 +51,12 @@ Name: "server_desktopicon"; Description: "为「服务端工具」创建桌面�
 Name: "autostart"; Description: "开机自启动已安装的组件（最小化到托盘）"; Flags: unchecked
 
 [Files]
+; 两端均为目录形式（exe + _internal 运行库）：启动时不再解压，速度快。
+; 两棵树中同名的运行库文件内容一致，安装到同一目录互相覆盖无副作用。
 ; 服务端
-Source: "..\release\MinecraftSyncServer\{#MyAppExeServer}"; DestDir: "{app}"; Components: server
+Source: "..\release\MinecraftSyncServer\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs; Components: server
 ; 客户端
-Source: "..\release\MinecraftSyncClient\{#MyAppExeClient}"; DestDir: "{app}"; Components: client
+Source: "..\release\MinecraftSyncClient\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs; Components: client
 
 [Icons]
 ; 开始菜单（始终创建）

@@ -119,6 +119,25 @@ def _mod_group_key(filename: str) -> str:
     return _VERSION_SEG.sub("", stem).strip().lower()
 
 
+def _is_distribution_junk(rel: str) -> bool:
+    """客户端文件目录里不该下发给客户端的文件：禁用副本与备份残留。
+
+    - ``*.jar.disabled`` / ``*.disabled``：服务端停用的模组，装了客户端也读不到，
+      发给客户端只会多下载一份；
+    - ``*.bak`` / ``*.bak-时间戳`` / ``*.old`` / ``*.temp`` / ``*.new`` / ``*~``：
+      历史备份/临时文件。
+    """
+    name = rel.rsplit("/", 1)[-1].lower()
+    if name.endswith(".disabled"):
+        return True
+    if name.endswith("~"):
+        return True
+    for part in (".bak", ".old", ".temp", ".tmp", ".new"):
+        if part in name:
+            return True
+    return False
+
+
 def _mod_version_key(filename: str) -> tuple:
     """模组版本数字元组（比较新旧，如 2.0 > 1.0）；无版本段返回 (0,)。"""
     stem = filename.rsplit(".", 1)[0] if "." in filename else filename
@@ -709,8 +728,17 @@ class TodoPage(QWidget):
             # 不能当作「空目录」继续：那会把该目录下已发布文件全判成删除
             raise SFTPError(
                 f"读取服务器客户端文件目录失败（{root}）：{exc}") from exc
-        return {rel: {"size": int(size), "mtime": int(mtime or 0)}
-                for rel, size, mtime in rows}
+        files: dict[str, dict] = {}
+        junk = 0
+        for rel, size, mtime in rows:
+            if _is_distribution_junk(rel):
+                junk += 1
+                continue
+            files[rel] = {"size": int(size), "mtime": int(mtime or 0)}
+        if junk:
+            log.info("发布待办检测：跳过 %d 个禁用/备份文件"
+                     "（.disabled、.bak 等，不下发给客户端）", junk)
+        return files
 
     @staticmethod
     def _match_rename_pairs(new_rows: list[dict], base: dict,
@@ -1407,6 +1435,29 @@ class TodoPage(QWidget):
                 log.warning("发布版本号与上次相同（%s），自动改为 %s",
                             manifest.version, new_version)
                 manifest.version = new_version
+            # 先多连接并行算好本次发布文件的内容哈希（写进任务 + 发布基线）：
+            # 客户端拿清单后能据此判断「本地文件是否已经一致」，一致就不重复下载，
+            # 界面也不会把「同名但内容相同」的旧提交误报成「有新更新」。
+            active = [it for it in items if it["status"] in ("new", "update", "rename")]
+            hashes: dict[str, str] = {}
+            if active:
+                def active_source(it: dict) -> str:
+                    if it.get("root") == "server":
+                        return SFTPManager.join(server_root, it["rel"])
+                    return TodoManifest.remote_source_path(sftp, client_dir, it["rel"])
+
+                hashes = hash_remote_parallel(
+                    sftp, self.config.host(), self.config.port(),
+                    self.config.username(), self.config.password(),
+                    [(it["rel"], active_source(it)) for it in active],
+                    workers=getattr(self.config, "scan_conns", 4))
+            items_size = {it["rel"]: int(it.get("size", 0) or 0) for it in items}
+            for task in tasks:
+                if task.action in ("install", "download"):
+                    rel = task.target.replace("\\", "/").lstrip("/")
+                    if rel in hashes and hashes.get(rel):
+                        task.hash = hashes[rel]
+                        task.size = int(items_size.get(rel, 0) or 0)
             for i, task in enumerate(tasks):
                 if task.action == "install" and task.local_file:
                     remote = TodoManifest.remote_source_path(sftp, client_dir, task.source)
@@ -1421,21 +1472,6 @@ class TodoPage(QWidget):
             # 禁用项保持旧状态 → 下次仍会检测出来（可重新启用后再发布）。
             base = normalize_files(
                 load_snapshot(self.config.current_id(), "publish").get("files", {}))
-            # 先多连接并行算好本次发布文件的新哈希（发布后写基线用），
-            # 再逐项回填；否则每个改动项都串行算一次哈希，项多时很慢。
-            active = [it for it in items if it["status"] in ("new", "update", "rename")]
-            hashes: dict[str, str] = {}
-            if active:
-                def active_source(it: dict) -> str:
-                    if it.get("root") == "server":
-                        return SFTPManager.join(server_root, it["rel"])
-                    return TodoManifest.remote_source_path(sftp, client_dir, it["rel"])
-
-                hashes = hash_remote_parallel(
-                    sftp, self.config.host(), self.config.port(),
-                    self.config.username(), self.config.password(),
-                    [(it["rel"], active_source(it)) for it in active],
-                    workers=getattr(self.config, "scan_conns", 4))
             for it in items:
                 rel = it["rel"]
                 if it["status"] in ("new", "update", "rename"):

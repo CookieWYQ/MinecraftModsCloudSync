@@ -23,6 +23,7 @@
 - **导入服务器配置**：支持拖入 `.mcscf` 配置文件自动导入（重复导入会提示覆盖），或通过文件对话框导入。
 - **自动更新检查与应用**：按设定间隔自动检查各服务器更新，检测到更新后「下载并应用更新」按钮会高亮可用，并显示「本次变更：新增 X · 修改 Y · 删除 Z」概览；任务列表首列用颜色标注新增 / 修改 / 删除，说明列写清来源（含「从服务端运行目录下载，服务器只存一份」）；服务端下发的软件设置自动生效。
 - **自动同步（免待办）**：可开关的定时直连拉取；服务端规定同步范围，客户端只下载允许的目录/文件，本地多余文件只提示、不删除。无论开关是否打开，都可随时点「立即检测并拉取」手动同步一次（不改变开关）。
+- **对齐服务端模组**：更新后仍提示「缺少网络通道」、或本地模组版本/数量和服务端对不上时，一键以服务端 `mods` 目录为准补齐与更新本地模组，并把本地同名模组的旧版本移到游戏目录下的 `mods_backup_mc_sync` 备份（不删除文件，客户端独有模组如小地图/光影/优化保持不动）。
 - **已知版本库**：拖入 `.minecraft` / `versions` 文件夹 / 启动器快捷方式自动识别版本；「选择已知版本…」快速设置客户端根目录。
 - **安全**：服务器 SFTP 信息加密保存、日志脱敏（客户端日志不出现任何 SFTP 服务器细节）。
 
@@ -47,7 +48,7 @@ client_app/     # 客户端：主窗口 + 更新引擎
 server_app/     # 服务端：主窗口 + 各工作流页面
 assets/         # 图标素材
 installer/      # Inno Setup 安装脚本
-build.py        # PyInstaller 打包脚本（生成单文件 exe）
+build.py        # PyInstaller 打包脚本（生成目录形式程序 + 安装程序）
 ```
 
 ## 构建与打包
@@ -56,7 +57,7 @@ build.py        # PyInstaller 打包脚本（生成单文件 exe）
 # 1) 安装依赖
 pip install -r requirements.txt
 
-# 2) 打包客户端与服务端单文件 exe（输出到 dist/）
+# 2) 打包客户端与服务端（目录形式，输出到 dist/ 与 release/）
 python build.py
 
 # 3) 编译 Windows 安装程序（需安装 Inno Setup）
@@ -64,15 +65,18 @@ ISCC installer/setup.iss
 ```
 
 Release 产物：
-- `MinecraftSyncClient.exe` — 客户端单文件
-- `MinecraftSyncServer.exe` — 服务端单文件
+- `MinecraftSyncClient.zip` — 客户端便携版（解压后运行 `MinecraftSyncClient.exe`）
+- `MinecraftSyncServer.zip` — 服务端便携版（解压后运行 `MinecraftSyncServer.exe`）
 - `MinecraftModsCloudSync_Setup_1.0.0.exe` — Windows 安装程序
+
+> 1.3.5 起改为目录形式打包（exe + `_internal` 运行库目录）：启动时无需解压，
+> 冷启动从 8~10 秒降到 2~4 秒。程序必须和 `_internal` 目录一起使用，不能单独拷走 exe。
 
 ## 技术栈
 
 - Python 3 + PySide6（Qt）图形界面
 - paramiko（SFTP）
-- PyInstaller（单文件打包）
+- PyInstaller（目录形式打包）
 - Inno Setup（安装程序）
 
 ## 说明

@@ -1,9 +1,14 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""一键构建脚本：生成图标 → PyInstaller 打包（单文件、无控制台）→ 汇总发布目录 → Inno Setup 编译安装程序。
+"""一键构建脚本：生成图标 → PyInstaller 打包（目录形式、无控制台）→ 汇总发布目录 → Inno Setup 编译安装程序。
+
+1.3.5 起改为 PyInstaller ``--onedir``：单文件 exe 每次启动都要把约 100MB
+运行时解压到 %TEMP% 再加载，冷启动 8~10 秒（杀软扫描时更久）；目录形式
+直接加载磁盘文件，启动时间降到 2~4 秒。安装包内同时放两端的目录树，
+便携版以 zip 形式发布。
 
 用法：
-    python build.py                # 完整构建（图标 + 双端 exe + 汇总 + 安装程序）
+    python build.py                # 完整构建（图标 + 双端程序 + 汇总 + 安装程序）
     python build.py --skip-icons   # 跳过图标生成（已有图标时更快）
     python build.py --skip-setup   # 跳过安装程序编译（未安装 Inno Setup 时）
     python build.py --gitee        # 构建完成后自动同步 Gitee（需环境变量 GITEE_TOKEN）
@@ -101,13 +106,14 @@ def build_icons() -> tuple[str, str]:
 
 def build_exe(entry: str, name: str, icon: str, admin: bool):
     print(f"=== 2/4 打包 {name} ===")
-    # 打包前结束同名进程：PyInstaller 需覆盖 dist 下的旧 exe，
+    # 打包前结束同名进程：PyInstaller 需覆盖 dist 下的旧文件，
     # 若旧实例仍在运行（文件被占用）会报 PermissionError [WinError 5] 拒绝访问。
     subprocess.run(["taskkill", "/F", "/IM", f"{name}.exe"],
                    capture_output=True, check=False)
     cmd = [
         VENV_PY, "-m", "PyInstaller",
-        "--noconfirm", "--clean", "--onefile", "--noconsole",
+        # 目录形式（--onedir）：启动时无需解压到临时目录，冷启动快得多
+        "--noconfirm", "--clean", "--onedir", "--noconsole",
         "--name", name,
         "--icon", icon,
         "--distpath", str(ROOT / "dist"),
@@ -126,7 +132,7 @@ def build_exe(entry: str, name: str, icon: str, admin: bool):
     ]
     if admin:
         # 客户端请求管理员权限（exe 图标带盾牌）
-        cmd.insert(cmd.index("--onefile") + 1, "--uac-admin")
+        cmd.insert(cmd.index("--onedir") + 1, "--uac-admin")
     run(cmd)
 
 
@@ -137,14 +143,21 @@ def assemble(client_ico: str, server_ico: str):
     shutil.rmtree(release, ignore_errors=True)
     release.mkdir(exist_ok=True)
 
-    server_dir = release / "MinecraftSyncServer"
-    client_dir = release / "MinecraftSyncClient"
-    server_dir.mkdir(exist_ok=True)
-    client_dir.mkdir(exist_ok=True)
+    for name in ("MinecraftSyncServer", "MinecraftSyncClient"):
+        src = dist / name
+        dest = release / name
+        if src.is_dir():
+            # PyInstaller --onedir 产物：整个目录一起发布（exe + _internal）
+            shutil.copytree(src, dest)
+        else:
+            # 兼容旧式单文件产物
+            dest.mkdir(exist_ok=True)
+            shutil.copy(dist / f"{name}.exe", dest / f"{name}.exe")
 
-    # 单文件 exe
-    shutil.copy(dist / "MinecraftSyncServer.exe", server_dir / "MinecraftSyncServer.exe")
-    shutil.copy(dist / "MinecraftSyncClient.exe", client_dir / "MinecraftSyncClient.exe")
+    # 便携版 zip（Gitee/GitHub 发行版附件；目录形式不能只发一个 exe）
+    for name in ("MinecraftSyncServer", "MinecraftSyncClient"):
+        shutil.make_archive(str(release / name), "zip",
+                            root_dir=str(release), base_dir=name)
 
     # 图标（供 Inno Setup 引用）
     icons_dir = release / "installer_assets"
@@ -155,10 +168,12 @@ def assemble(client_ico: str, server_ico: str):
 
 
 def gitee_sync(version: str, body_file: str = "") -> int:
-    """调用 tools/gitee_sync.py：同步代码到 Gitee + 创建/更新发行版 + 上传 3 个附件。
+    """调用 tools/gitee_sync.py：同步代码到 Gitee + 创建/更新发行版 + 上传附件。
+
+    附件：客户端 zip、服务端 zip（便携版目录）、安装程序 exe。
 
     令牌按顺序自动获取：命令行 --token > 环境变量 GITEE_TOKEN > Windows 凭据管理器
-    （可先运行 python tools/gitee_sync.py --save-token 你的令牌 永久保存）。
+     （可先运行 python tools/gitee_sync.py --save-token 你的令牌 永久保存）。
     """
     print("=== 5/5 同步 Gitee ===")
     release = ROOT / "release"
@@ -170,8 +185,8 @@ def gitee_sync(version: str, body_file: str = "") -> int:
         "--tag", tag,
         "--name", tag,
         "--assets",
-        str(release / "MinecraftSyncClient" / "MinecraftSyncClient.exe"),
-        str(release / "MinecraftSyncServer" / "MinecraftSyncServer.exe"),
+        str(release / "MinecraftSyncClient.zip"),
+        str(release / "MinecraftSyncServer.zip"),
         str(setup),
     ]
     if body_file:
@@ -250,8 +265,8 @@ def main() -> int:
     if setup is None:
         return 1
     print("\n构建完成。发布产物（release 目录）：")
-    print(f"  {ROOT / 'release' / 'MinecraftSyncClient' / 'MinecraftSyncClient.exe'}")
-    print(f"  {ROOT / 'release' / 'MinecraftSyncServer' / 'MinecraftSyncServer.exe'}")
+    print(f"  {ROOT / 'release' / 'MinecraftSyncClient.zip'}")
+    print(f"  {ROOT / 'release' / 'MinecraftSyncServer.zip'}")
     print(f"  {setup}")
     if args.gitee:
         gitee_sync(version, args.gitee_body_file)

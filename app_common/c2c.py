@@ -193,11 +193,13 @@ def send_worker(config, client_uuid: str, version: str, progress_cb=None) -> str
                     used.add(x)
                     break
 
-        def add_task(action, category, target, source="", description=""):
+        def add_task(action, category, target, source="", description="", rel_for_hash=""):
+            h = local_hashes.get(rel_for_hash or target, "")
             tasks.append(TaskItem(
                 action=action, category=category, target=safe_target(target),
                 source=safe_target(source) if source else "",
-                description=description))
+                description=description,
+                hash=h if action in ("install", "download") else ""))
 
         for rel, _ in files:
             if rel in matched:
@@ -205,18 +207,18 @@ def send_worker(config, client_uuid: str, version: str, progress_cb=None) -> str
                 add_task("delete", _infer_category(x), x,
                          description="C2C 改名（删除旧文件）")
                 add_task("install", _infer_category(rel), rel, rel,
-                         description="C2C 改名（安装新文件）")
+                         description="C2C 改名（安装新文件）", rel_for_hash=rel)
                 uploads.append(rel)
                 renamed_n += 1
             elif rel in added:
                 add_task("install", _infer_category(rel), rel, rel,
-                         description="C2C 文件发布")
+                         description="C2C 文件发布", rel_for_hash=rel)
                 uploads.append(rel)
                 installed_n += 1
             elif prev_meta.get(rel) is None or prev_meta.get(rel) != local_hashes[rel]:
                 # 旧清单无哈希记录（无法判断）或内容已变化 → 重新上传安装
                 add_task("install", _infer_category(rel), rel, rel,
-                         description="C2C 文件更新")
+                         description="C2C 文件更新", rel_for_hash=rel)
                 uploads.append(rel)
                 updated_n += 1
             # else 内容未变化 → 跳过（不重复上传）

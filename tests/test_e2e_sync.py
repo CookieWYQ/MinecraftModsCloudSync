@@ -263,6 +263,13 @@ try:
     assert abs_by_target["mods/both-mod-1.0.jar"] == "/mods/both-mod-1.0.jar", \
         abs_by_target
     assert abs_by_target["mods/client-only-1.0.jar"] == "", abs_by_target
+    # 新版清单必须带内容指纹（客户端据此判断“已同步”而不是靠文件名）
+    task_by_target = {t["target"]: t for t in manifest["tasks"]}
+    for rel in expected:
+        task = task_by_target[rel]
+        assert len(task.get("hash", "")) == 32, f"清单缺少 md5: {rel} {task}"
+        assert int(task.get("size", 0)) > 0, f"清单缺少大小: {rel} {task}"
+    print("发布清单带 hash/size：通过")
     publish_snap = load_snapshot(server_cfg.current_id(), "publish")
     assert len(publish_snap["files"]) == 4, publish_snap
 
